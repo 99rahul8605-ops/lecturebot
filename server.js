@@ -1237,6 +1237,136 @@ function extractStartCode(raw) {
   return s;
 }
 
+// Shared single/bulk lecture delivery helper used by both `/start <code >`
+// and `POST /api/lectures/deliver` (so Mini App clicks deliver directly via
+// bot without ever exposing file codes to the frontend).
+async function deliverCodeToChat(chatId, fromUser, param, { sendBotErrors = true } = {}) {
+  const userId = fromUser?.id ?? Number(chatId);
+  if (param.startsWith("B") && !db.fileRecord.findByCode(param)) {
+    try {
+      const batch = db.bulkBatch.findByCode(param);
+      if (!batch) {
+        if (sendBotErrors) await bot.sendMessage(chatId, `File not found. Link may be invalid.`).catch(() => {});
+        return { ok: false, status: 404, error: "File not found." };
+      }
+      let hasVideo = false, failedCount = 0, limitBlockedCount = 0, totalEvicted = 0, sentAny = false;
+      for (const f of batch.files) {
+        const isVideoFile = f.file_type === "video" || f.file_type === "video_note";
+        let reserved = false;
+        if (isVideoFile && !bypassesDailyVideoLimit(userId)) {
+          const limCheck = tryReserveVideoSlot(userId);
+          if (!limCheck.allowed) { limitBlockedCount++; continue; }
+          reserved = true;
+        }
+        let sentMsg;
+        try {
+          sentMsg = await sendFile(bot, chatId, f);
+        } catch (fileErr) {
+          if (reserved) releaseVideoSlot(userId);
+          failedCount++;
+          continue;
+        }
+        if (sentMsg) sentAny = true;
+        if (isVideoFile && sentMsg) {
+          hasVideo = true;
+          totalEvicted += await scheduleDelete(bot, chatId, sentMsg.message_id, new Date(Date.now() + 6 * 60 * 60 * 1000));
+        }
+        if (sentMsg) logLectureActivity(bot, fromUser, { file_type: f.file_type, file_name: f.file_name, code: param });
+      }
+      if (hasVideo) {
+        const noticeLines = [`⚠️ Videos will auto-delete after 6 hours.`];
+        const ev = evictionNotice(totalEvicted);
+        if (ev) noticeLines.push("", ev);
+        await bot.sendMessage(chatId, noticeLines.join("\n")).catch(() => {});
+      }
+      if (failedCount > 0) await bot.sendMessage(chatId, `⚠️ ${failedCount} file(s) in this batch couldn't be delivered (owner needs to re-upload them).`).catch(() => {});
+      if (limitBlockedCount > 0) await bot.sendMessage(chatId, `🚫 <b>Daily limit reached!</b>\n\n${limitBlockedCount} video(s) in this batch weren't sent — you've hit your <b>${DAILY_VIDEO_LIMIT} videos/day</b> limit.\n📅 Resets at midnight.`, { parse_mode: "HTML" }).catch(() => {});
+      if (!sentAny && limitBlockedCount > 0) return { ok: false, status: 429, error: `Daily limit reached (${DAILY_VIDEO_LIMIT} videos/day). Resets at midnight.` };
+      if (!sentAny && failedCount > 0) return { ok: false, status: 502, error: "Could not deliver this batch." };
+      return { ok: true };
+    } catch (err) {
+      console.error(`[Bulk lecture delivery] code=${param} error=${err.response?.body?.description || err.message}`);
+      if (sendBotErrors) await bot.sendMessage(chatId, `⚠️ Batch delivery failed. Please try again. If it keeps happening, contact the owner with code: ${param}`).catch(() => {});
+      return { ok: false, status: 502, error: "Batch delivery failed. Please try again." };
+    }
+  }
+
+  try {
+    const record = db.fileRecord.findByCode(param);
+    if (!record) {
+      if (sendBotErrors) await bot.sendMessage(chatId, `File not found. Link may be invalid.`).catch(() => {});
+      return { ok: false, status: 404, error: "File not found." };
+    }
+    const isVideo = record.file_type === "video" || record.file_type === "video_note";
+    if (isVideo && db.fileRecord.isDeliveryActive(record.id, chatId, 6 * 60 * 60 * 1000)) {
+      if (sendBotErrors) await bot.sendMessage(chatId, `⚠️ This video was already delivered. You can request it again after 6 hours.`).catch(() => {});
+      return { ok: false, status: 429, error: "Already delivered. You can request it again after 6 hours." };
+    }
+    if (isVideo && !bypassesDailyVideoLimit(userId)) {
+      const limCheck = tryReserveVideoSlot(userId);
+      if (!limCheck.allowed) {
+        if (sendBotErrors) await bot.sendMessage(chatId, `🚫 <b>Daily limit reached!</b>\n\nYou've watched <b>${DAILY_VIDEO_LIMIT} videos</b> today.\n📅 Resets at midnight.`, { parse_mode: "HTML" }).catch(() => {});
+        return { ok: false, status: 429, error: `Daily limit reached (${DAILY_VIDEO_LIMIT} videos/day). Resets at midnight.` };
+      }
+      let sentMsg;
+      try {
+        sentMsg = await sendFile(bot, chatId, record);
+      } catch (err) {
+        releaseVideoSlot(userId);
+        throw err;
+      }
+      const lim = limCheck;
+      const evicted = await scheduleDelete(bot, chatId, sentMsg.message_id, new Date(Date.now() + 6 * 60 * 60 * 1000));
+      db.fileRecord.addDeliveredTo(record.id, chatId);
+      FileRecord.updateOne({ code: record.code }, { $addToSet: { delivered_to: chatId } }).catch(() => {});
+      stampMongoDeliveredAt(record.id, chatId, Date.now());
+      await scheduleUndeliver(record.id, record.code, chatId, new Date(Date.now() + 6 * 60 * 60 * 1000));
+      checkSuspiciousActivity(bot, fromUser, record.code);
+      logLectureActivity(bot, fromUser, record, { todayUsed: lim.used });
+      const lines = [`⚠️ This video auto-deletes in 6 hours.`, ``, `📊 <b>Today:</b> ${lim.used}/${DAILY_VIDEO_LIMIT} videos`];
+      if (lim.remaining === 0) lines.push(`🚫 Limit reached for today!`);
+      else if (lim.remaining <= 3) lines.push(`⚠️ Only <b>${lim.remaining}</b> left today!`);
+      const evictionMsg = evictionNotice(evicted);
+      if (evictionMsg) lines.push(``, evictionMsg);
+      await bot.sendMessage(chatId, lines.join("\n"), { parse_mode: "HTML" }).catch(() => {});
+      return { ok: true };
+    }
+    const sentMsg = await sendFile(bot, chatId, record);
+    logLectureActivity(bot, fromUser, record, null);
+    if (isVideo) {
+      const evicted = await scheduleDelete(bot, chatId, sentMsg.message_id, new Date(Date.now() + 6 * 60 * 60 * 1000));
+      db.fileRecord.addDeliveredTo(record.id, chatId);
+      FileRecord.updateOne({ code: record.code }, { $addToSet: { delivered_to: chatId } }).catch(() => {});
+      stampMongoDeliveredAt(record.id, chatId, Date.now());
+      await scheduleUndeliver(record.id, record.code, chatId, new Date(Date.now() + 6 * 60 * 60 * 1000));
+      const ownerLines = [`⚠️ This video auto-deletes in 6 hours.`];
+      const ownerEvictionMsg = evictionNotice(evicted);
+      if (ownerEvictionMsg) ownerLines.push(``, ownerEvictionMsg);
+      await bot.sendMessage(chatId, ownerLines.join("\n")).catch(() => {});
+    }
+    return { ok: true };
+  } catch (err) {
+    const primary = err.response?.body?.description || err.message;
+    const backup = err.deliveryBackupError?.response?.body?.description || err.deliveryBackupError?.message;
+    console.error(`[Lecture delivery failed] code=${param} user=${chatId} primary=${primary}${backup ? ` backup=${backup}` : ''}`);
+    const unavailable = /wrong file identifier|file identifier|file reference|file not found|message to copy not found|message_id_invalid|message to forward not found/i.test(`${primary} ${backup || ''}`);
+    const cantInitiate = /bot was blocked|user is deactivated|chat not found|bot can't initiate/i.test(primary || "");
+    if (sendBotErrors && !cantInitiate) {
+      bot.sendMessage(chatId, unavailable
+        ? `⚠️ This lecture's Telegram file/backup is unavailable. Please contact the admin with lecture code: ${param}`
+        : `⚠️ Lecture could not be delivered. Please retry. If it persists, contact the admin with lecture code: ${param}`
+      ).catch(() => {});
+    }
+    return {
+      ok: false,
+      status: cantInitiate ? 400 : 502,
+      error: cantInitiate
+        ? "Please open the bot and tap /start first so it can message you."
+        : "Lecture could not be delivered. Please try again."
+    };
+  }
+}
+
 // Delivers a single FileRecord to the owner's DM, scheduling the normal 6h
 // auto-delete for videos while respecting the owner's exemption from the
 // 3-active-video cap (enforceActiveVideoCap returns 0 for OWNER_ID).
@@ -1256,6 +1386,69 @@ async function deliverFileToOwner(record, fromUser, activityCode) {
   return { isVideo };
 }
 
+// Server-side single lecture / notes delivery so raw Telegram file codes are
+// never sent to the Mini App or exposed in browser network payloads.
+app.post("/api/lectures/deliver", async (req, res) => {
+  try {
+    const user = getVerifiedTelegramCheckoutUser(req);
+    if (!user) return res.status(401).json({ error: "Unauthorized" });
+    if (!bot) return res.status(503).json({ error: "Bot is not ready yet. Please try again." });
+
+    const userId = Number(user.id);
+    const uidStr = String(user.id);
+    if (!isOwner(userId) && db.bannedUser.isBanned(uidStr)) {
+      return res.status(403).json({ error: "You have been banned from using this bot." });
+    }
+
+    const lectureId = String(req.body?.lectureId || "").trim();
+    const type = req.body?.type === "notes" ? "notes" : "lecture";
+    if (!lectureId) return res.status(400).json({ error: "lectureId required" });
+
+    const found = courseRoutes.findLectureById(lectureId);
+    if (!found) return res.status(404).json({ error: "Lecture not found" });
+    const { batch, lecture } = found;
+    if (lecture.comingSoon) return res.status(400).json({ error: "Lecture is coming soon" });
+
+    const staffBypass = isOwner(userId) || hasBotAdminPower(userId, "bypassRestrictions");
+    if (!staffBypass) {
+      if (batch.isPublic !== true) return res.status(404).json({ error: "Lecture not found" });
+      const hasPrem = courseRoutes.hasPremiumAccess(uidStr, batch);
+      if (batch.isPremium && !lecture.isDemo && !hasPrem) {
+        return res.status(403).json({ error: "Premium access required" });
+      }
+      const permanentlyUnlocked = Array.isArray(batch.premiumUsers) && batch.premiumUsers.includes(uidStr);
+      if (!lecture.isDemo && !permanentlyUnlocked && !(batch.isPremium && hasPrem)) {
+        const adsFree = getAdsFreeStatus(uidStr);
+        const accessRec = db.access.findOne(uidStr);
+        const hasAdPass = !!(accessRec && accessRec.expiresAt && new Date(accessRec.expiresAt) > new Date());
+        if (!adsFree.active && !hasAdPass) {
+          return res.status(403).json({ error: "Watch an ad to unlock access!" });
+        }
+      }
+    }
+
+    const rawTarget = String(type === "notes" ? (lecture.notes || "") : (lecture.link || "")).trim();
+    if (!rawTarget) return res.status(404).json({ error: "Link not available" });
+
+    const isExternalUrl = /^https?:\/\//i.test(rawTarget) && !/^https?:\/\/t\.me\/[^?]+\?start=/i.test(rawTarget);
+    if (isExternalUrl) {
+      return res.json({ ok: true, externalUrl: rawTarget });
+    }
+
+    const code = extractStartCode(rawTarget);
+    if (!code) return res.status(404).json({ error: "Link not available" });
+
+    const result = await deliverCodeToChat(userId, user, code, { sendBotErrors: false });
+    if (!result.ok) {
+      return res.status(result.status || 500).json({ error: result.error || "Delivery failed" });
+    }
+    return res.json({ ok: true, delivered: true });
+  } catch (e) {
+    console.error("Lecture deliver error:", e.message);
+    res.status(500).json({ error: "Delivery failed" });
+  }
+});
+
 // Owner-only batch lecture delivery: lets the owner select multiple lectures in
 // the Mini App and receive all of them in Telegram in one action.
 app.post("/api/owner/deliver-lectures", async (req, res) => {
@@ -1265,9 +1458,15 @@ app.post("/api/owner/deliver-lectures", async (req, res) => {
     if (!isOwner(Number(user.id))) return res.status(403).json({ error: "Owner only" });
     if (!bot) return res.status(503).json({ error: "Bot is not ready yet. Please try again." });
 
+    const lectureIds = Array.isArray(req.body?.lectureIds) ? req.body.lectureIds : [];
     const rawList = Array.isArray(req.body?.codes) ? req.body.codes : [];
     const seen = new Set();
     const codes = [];
+    for (const lid of lectureIds) {
+      const found = courseRoutes.findLectureById(String(lid || "").trim());
+      const code = extractStartCode(found?.lecture?.link || "");
+      if (code && !seen.has(code)) { seen.add(code); codes.push(code); }
+    }
     for (const item of rawList) {
       const code = extractStartCode(item);
       if (code && !seen.has(code)) { seen.add(code); codes.push(code); }
@@ -2124,115 +2323,7 @@ async function startBot() {
         return;
       }
 
-      // Single-file codes can also start with B; only enter bulk flow if
-      // a matching bulk batch actually exists.
-      if (param.startsWith("B") && !db.fileRecord.findByCode(param)) {
-        try {
-          const batch = db.bulkBatch.findByCode(param);
-          if (!batch) return bot.sendMessage(chatId, `File not found. Link may be invalid.`);
-          let hasVideo = false, failedCount = 0, limitBlockedCount = 0, totalEvicted = 0;
-          for (const f of batch.files) {
-            const isVideoFile = f.file_type==="video"||f.file_type==="video_note";
-            // Same daily cap enforced on the single-file path below — this loop
-            // was missing it entirely, letting a batch of N videos bypass the
-            // per-day limit completely regardless of N. Video only; owner and
-            // admins with Bypass 10 Video Limit are exempt. Non-video files are
-            // unaffected, same as the single-file path.
-            // Reserve BEFORE sending (atomic, no await gap) so parallel requests
-            // can't all pass the check before any of them commit — see
-            // tryReserveVideoSlot() for why.
-            let reserved = false;
-            if (isVideoFile && !bypassesDailyVideoLimit(userId)) {
-              const limCheck = tryReserveVideoSlot(userId);
-              if (!limCheck.allowed) { limitBlockedCount++; continue; }
-              reserved = true;
-            }
-            let sentMsg;
-            try {
-              sentMsg = await sendFile(bot, chatId, f);
-            } catch (fileErr) {
-              // One broken file (dead file_id + no channel copy to fall back on) must
-              // not abort the whole batch — skip it and keep sending the rest.
-              if (reserved) releaseVideoSlot(userId); // give the slot back, delivery never happened
-              failedCount++;
-              continue;
-            }
-            if (isVideoFile && sentMsg) {
-              hasVideo=true;
-              totalEvicted += await scheduleDelete(bot,chatId,sentMsg.message_id,new Date(Date.now()+6*60*60*1000));
-            }
-            if (sentMsg) logLectureActivity(bot, msg.from, { file_type: f.file_type, file_name: f.file_name, code: param });
-          }
-          if (hasVideo) {
-            var noticeLines = [`⚠️ Videos will auto-delete after 6 hours.`];
-            var ev = evictionNotice(totalEvicted);
-            if (ev) noticeLines.push("", ev);
-            await bot.sendMessage(chatId, noticeLines.join("\n"));
-          }
-          if (failedCount > 0) await bot.sendMessage(chatId, `⚠️ ${failedCount} file(s) in this batch couldn't be delivered (owner needs to re-upload them).`);
-          if (limitBlockedCount > 0) await bot.sendMessage(chatId, `🚫 <b>Daily limit reached!</b>\n\n${limitBlockedCount} video(s) in this batch weren't sent — you've hit your <b>${DAILY_VIDEO_LIMIT} videos/day</b> limit.\n📅 Resets at midnight.`, { parse_mode:"HTML" });
-          return;
-        } catch (err) {
-          console.error(`[Bulk lecture delivery] code=${param} error=${err.response?.body?.description || err.message}`);
-          return bot.sendMessage(chatId, `⚠️ Batch delivery failed. Please try again. If it keeps happening, contact the owner with code: ${param}`);
-        }
-      }
-
-      // Single file
-      try {
-        const record = db.fileRecord.findByCode(param);
-        if (!record) return bot.sendMessage(chatId, `File not found. Link may be invalid.`);
-        const isVideo = record.file_type==="video"||record.file_type==="video_note";
-        if (isVideo && db.fileRecord.isDeliveryActive(record.id, chatId, 6*60*60*1000)) return bot.sendMessage(chatId, `⚠️ This video was already delivered. You can request it again after 6 hours.`);
-        if (isVideo && !bypassesDailyVideoLimit(userId)) {
-          const limCheck = tryReserveVideoSlot(userId);
-          if (!limCheck.allowed) return bot.sendMessage(chatId, `🚫 <b>Daily limit reached!</b>\n\nYou've watched <b>${DAILY_VIDEO_LIMIT} videos</b> today.\n📅 Resets at midnight.`, { parse_mode:"HTML" });
-          let sentMsg;
-          try {
-            sentMsg = await sendFile(bot, chatId, record);
-          } catch (err) {
-            releaseVideoSlot(userId); // delivery failed — give the reserved slot back
-            throw err;
-          }
-          const lim = limCheck;
-          const evicted = await scheduleDelete(bot,chatId,sentMsg.message_id,new Date(Date.now()+6*60*60*1000));
-          db.fileRecord.addDeliveredTo(record.id,chatId);
-          FileRecord.updateOne({ code:record.code },{ $addToSet:{ delivered_to:chatId } }).catch(() => {});
-          stampMongoDeliveredAt(record.id, chatId, Date.now());
-          await scheduleUndeliver(record.id, record.code, chatId, new Date(Date.now()+6*60*60*1000));
-          checkSuspiciousActivity(bot, msg.from, record.code);
-          logLectureActivity(bot, msg.from, record, { todayUsed: lim.used });
-          const lines=[`⚠️ This video auto-deletes in 6 hours.`,``,`📊 <b>Today:</b> ${lim.used}/${DAILY_VIDEO_LIMIT} videos`];
-          if(lim.remaining===0) lines.push(`🚫 Limit reached for today!`);
-          else if(lim.remaining<=3) lines.push(`⚠️ Only <b>${lim.remaining}</b> left today!`);
-          const evictionMsg = evictionNotice(evicted);
-          if (evictionMsg) lines.push(``, evictionMsg);
-          await bot.sendMessage(chatId, lines.join("\n"), { parse_mode:"HTML" });
-          return;
-        }
-        const sentMsg = await sendFile(bot, chatId, record);
-        logLectureActivity(bot, msg.from, record, null);
-        if (isVideo) {
-          const evicted = await scheduleDelete(bot,chatId,sentMsg.message_id,new Date(Date.now()+6*60*60*1000));
-          db.fileRecord.addDeliveredTo(record.id,chatId);
-          FileRecord.updateOne({ code:record.code },{ $addToSet:{ delivered_to:chatId } }).catch(() => {});
-          stampMongoDeliveredAt(record.id, chatId, Date.now());
-          await scheduleUndeliver(record.id, record.code, chatId, new Date(Date.now()+6*60*60*1000));
-          var ownerLines = [`⚠️ This video auto-deletes in 6 hours.`];
-          var ownerEvictionMsg = evictionNotice(evicted);
-          if (ownerEvictionMsg) ownerLines.push(``, ownerEvictionMsg);
-          await bot.sendMessage(chatId, ownerLines.join("\n"));
-        }
-      } catch (err) {
-        const primary = err.response?.body?.description || err.message;
-        const backup = err.deliveryBackupError?.response?.body?.description || err.deliveryBackupError?.message;
-        console.error(`[Lecture delivery failed] code=${param} user=${chatId} primary=${primary}${backup ? ` backup=${backup}` : ''}`);
-        const unavailable = /wrong file identifier|file identifier|file reference|file not found|message to copy not found|message_id_invalid|message to forward not found/i.test(`${primary} ${backup || ''}`);
-        bot.sendMessage(chatId, unavailable
-          ? `⚠️ This lecture's Telegram file/backup is unavailable. Please contact the admin with lecture code: ${param}`
-          : `⚠️ Lecture could not be delivered. Please retry. If it persists, contact the admin with lecture code: ${param}`
-        ).catch(() => {});
-      }
+      await deliverCodeToChat(chatId, msg.from, param, { sendBotErrors: true });
       return;
     }
 
