@@ -1251,7 +1251,7 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{outline:3px so
   <button class="owner-multi-all-btn" id="ownerSelectAllBtn" onclick="toggleOwnerSelectAll()">Select All</button>
   <span class="owner-multi-count" id="ownerSelectedCount">0 selected</span>
   <button class="owner-multi-send-btn" id="ownerDeliverBtn" onclick="deliverSelectedOwnerLectures()" disabled>
-    <i class="ti ti-send"></i> Call Videos
+    <i class="ti ti-send"></i> Send (0)
   </button>
 </div>
 
@@ -4284,8 +4284,8 @@ function _resetOwnerSelectOnLeave(prevPage) {
 }
 
 function _syncOwnerSelectUI(targetPageId) {
-  var activeEl = targetPageId ? document.getElementById(targetPageId) : document.querySelector('.page.active');
-  var pageId = activeEl ? activeEl.id : '';
+  var currentStackPage = (typeof pageStack !== 'undefined' && pageStack.length) ? ('page-' + pageStack[pageStack.length - 1]) : '';
+  var pageId = targetPageId || currentStackPage || (document.querySelector('.page.active') ? document.querySelector('.page.active').id : '');
   var onLecturePage = (pageId === 'page-units' || pageId === 'page-lectures');
   var canUse = !!isOwner && onLecturePage && _ownerSelectableOrder.length > 0;
 
@@ -4305,6 +4305,7 @@ function _syncOwnerSelectUI(targetPageId) {
   var showBar = canUse && _ownerSelectMode;
   var bar = document.getElementById('ownerMultiBar');
   if (bar) bar.classList.toggle('show', showBar);
+  document.body.classList.toggle('owner-selecting', showBar);
   var unitsPage = document.getElementById('page-units');
   var lecsPage = document.getElementById('page-lectures');
   if (unitsPage) unitsPage.classList.toggle('owner-selecting', showBar && pageId === 'page-units');
@@ -4317,14 +4318,14 @@ function _syncOwnerSelectUI(targetPageId) {
   var allBtn = document.getElementById('ownerSelectAllBtn');
   if (allBtn) {
     var allSelected = _ownerSelectableOrder.length > 0 && _ownerSelectableOrder.every(function (id) { return _ownerSelectedIds.has(id); });
-    allBtn.textContent = allSelected ? 'Clear' : 'Select All';
+    allBtn.textContent = allSelected ? 'Clear All' : 'Select All';
   }
   var sendBtn = document.getElementById('ownerDeliverBtn');
   if (sendBtn) {
     sendBtn.disabled = _ownerDeliverInFlight || count === 0;
     sendBtn.innerHTML = _ownerDeliverInFlight
       ? '<i class="ti ti-loader-2"></i> Sending...'
-      : '<i class="ti ti-send"></i> Call Videos (' + count + ')';
+      : '<i class="ti ti-send"></i> Send (' + count + ')';
   }
 }
 
@@ -5762,13 +5763,14 @@ body.light-mode .lec-mini-notes{background:var(--surface2);color:var(--text)}
 .lec-select-box.checked{background:linear-gradient(135deg,var(--accent),var(--accent2));border-color:var(--accent);color:#fff}
 .lec-row.lec-selected{border-color:var(--accent);background:rgba(79,142,247,0.12)}
 .lec-row.lec-select-disabled{opacity:0.55}
-.owner-multi-bar{position:fixed;left:0;right:0;bottom:0;z-index:30;background:var(--topbar);border-top:1px solid var(--border);padding:10px 16px calc(10px + var(--tg-safe-bottom,0px));display:none;align-items:center;gap:10px;box-shadow:0 -6px 24px rgba(0,0,0,0.28)}
+.owner-multi-bar{position:fixed;left:0;right:0;bottom:0;z-index:400;max-width:480px;margin:0 auto;min-height:72px;background:var(--topbar);border-top:1px solid var(--border);padding:12px 16px calc(12px + var(--tg-safe-bottom,0px));display:none;align-items:center;gap:10px;box-shadow:0 -8px 28px rgba(0,0,0,0.36)}
 .owner-multi-bar.show{display:flex}
-.owner-multi-all-btn{background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:20px;font-size:12px;font-weight:600;cursor:pointer;flex-shrink:0}
-.owner-multi-count{flex:1;min-width:0;font-size:12px;font-weight:600;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.owner-multi-send-btn{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;border:none;padding:10px 16px;border-radius:20px;font-size:12px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px;flex-shrink:0;transition:opacity 0.15s}
+.owner-multi-all-btn{background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:9px 14px;border-radius:20px;font-size:12px;font-weight:600;cursor:pointer;flex-shrink:0}
+.owner-multi-count{flex:1;min-width:0;font-size:12px;font-weight:600;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}
+.owner-multi-send-btn{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;border:none;padding:10px 18px;border-radius:20px;font-size:13px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px;flex-shrink:0;transition:opacity 0.15s}
 .owner-multi-send-btn:disabled{background:var(--surface3);color:var(--text3);cursor:not-allowed}
-#page-units.owner-selecting .page-body,#page-lectures.owner-selecting .page-body{padding-bottom:80px}
+body.owner-selecting .bottom-nav{display:none !important}
+#page-units.owner-selecting .page-body,#page-lectures.owner-selecting .page-body{padding-bottom:92px}
 
 /* ── Announcement Bell ───────────────────────────── */
 .bell-btn{position:relative;width:36px;height:36px;border-radius:50%;background:var(--surface2);border:none;color:var(--text);cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0;transition:background 0.2s}
