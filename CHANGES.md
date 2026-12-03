@@ -1,5 +1,121 @@
 # EduBot update: Study tab, multi-select lectures, new backend
 
+## Update 12: Deep security audit (round 2 — "treat it as someone else's project")
+
+**A. Bot token leak in channel photo URL — critical (from Update 11)**
+Already fixed. See Update 11.
+
+**B. /health endpoint — info disclosure without auth**
+`GET /health` returned `mongo`, `sqlite`, and `uptime` to anyone on the internet with no authentication.
+Attackers use this to fingerprint the tech stack, learn restart times (useful for detecting when patches deploy),
+and confirm the server is live for recon. Fix: internal callers (loopback + secret token) still see the full
+response; anyone else gets only `{status:"ok"}` — enough for load-balancer health checks.
+
+**C. POST /coupons/validate — coupon enumeration without login**
+No Telegram session was required, so a script could brute-force valid coupon codes without a Mini App session.
+The actual discount is always recalculated server-side so this never turned into a free purchase, but it
+would have let anyone discover active codes. Fix: a valid Telegram session is now required (401 otherwise).
+
+**D. Duplicate HMAC code with inconsistent freshness window**
+`getVerifiedTelegramCheckoutUser` in `server.js` was a 40-line copy of the shared Telegram HMAC check in
+`security.js`, with a 24-hour window instead of the shared 48-hour window. Two code paths = two places to
+update when the check needs changing, and risk of divergence. Fix: replaced with a one-line call to
+`security.getTgUser(req, 24 * 60 * 60)`. Added an optional `maxAgeSec` argument to `getTgUser` so callers
+can tighten the window without duplicating the HMAC logic. The 24-hour window for payment routes is kept
+(tighter is more secure for financial operations).
+
+**E. Findings that looked suspicious but are safe (documented for completeness)**
+* `:uid` params on admin routes — all have `verifyOwner`/`verifyAdmin` directly on the route. ✓
+* All `:userId` param routes — covered by `router.param('userId', _denyUnlessSelf)`. ✓
+* `POST /rewards/redeem` and `/redeem-referral-adsfree` — `bodyIdentityGuard` enforces caller = owner. ✓
+* Razorpay webhook — HMAC checked with `crypto.timingSafeEqual` on the raw body. ✓
+* Paytm callback — checksum verified via `PaytmChecksum.verifySignature`, then authoritative status re-fetched
+  from Paytm's DevPort API (double verification). ✓
+* MongoDB queries in `study.js` — all use `req.uid` (set by verified `auth` middleware); `isId()` validates
+  ObjectId params before they reach Mongoose; no raw operator injection path exists. ✓
+* `GET /force-join/channels` — public endpoint returning admin-configured channel names and links. These are
+  the channels users need to join, so them being public is by design. ✓
+* `grantBatchAccess` — called only after payment signature verification; uses MongoDB `$addToSet` (idempotent,
+  no double-grant on retries). ✓
+* `Batch.findById(req.params.bid)` — Mongoose casts `:bid` to ObjectId; malformed values throw CastError
+  (caught by try/catch → 500); operator-injection objects become "[object Object]" strings in URL params. ✓
+* Razorpay public key (`RAZORPAY_KEY_ID`) in `/api/razorpay/create-order` response — this is the PUBLIC key
+  required by Razorpay Checkout.js in the browser. The SECRET key never leaves the server. ✓
+
+**F. Known risk (intentional, documented)**
+`/mn-sdk.js` proxies `https://libtl.com/sdk.js` (Monetag ad SDK) with no integrity check. If libtl.com is
+ever compromised, the cached malicious script would run in users' Mini Apps for up to 10 minutes. This is a
+supply-chain risk that exists whenever any third-party ad SDK is used. The comment in the code acknowledges
+this and explains the proxy was added to bypass ad-blockers. If the proxy is re-disabled (pointing directly
+to libtl.com), the risk moves to the client's browser instead. No code change made here — business decision.
+
+## Update 11: Security hardening
+All these gaps were confirmed by reading and testing the code; none required exploiting a live instance.
+
+### A — Identity: who is this user?
+* `security.js` now holds one shared, timing-safe HMAC check that rejects Telegram `initData` older than 48 hours
+  (before: a leaked `initData` was valid indefinitely as a session replay token).
+* `server.js` and `routes/study.js` both use this shared helper.
+* `app.set("trust proxy", 1)` (was `true` = trust ALL hops; a client could have spoofed its own IP, defeating
+  same-IP detection and all rate limits).
+* `app.disable("x-powered-by")` stops the server from advertising Express + its version.
+
+### B — IDOR: acting as someone else
+* `router.param("userId", ...)` + `router.use(bodyIdentityGuard)` in `routes/course.js`: any route that names a
+  user (`:userId` URL param, `userId`/`referredId` in the body or query) now verifies the caller is THAT user or an
+  admin. Before this, any logged-in student could call e.g. `/api/refer/record` with
+  `referredId: "someone_else"` to credit themselves with another person's referral.
+* `POST /api/refer/record` is now `requireInternal` (the bot's own loopback calls). A direct student call
+  now returns 403.
+
+### C — Data leaks in GET /batches
+* The old handler sent every batch (including unpublished drafts) to anyone with a Telegram session.
+  Now: only `isPublic === true` batches are sent to students, and unauthenticated requests get 401.
+* `premiumUsers` (a full list of paying students' Telegram IDs) was sent to everyone.
+  Now: a student only sees their own id in `premiumUsers` (or an empty array).
+* Locked premium lectures' `link` and `notes` are set to `""` by `stripPremiumLinks` (this already existed).
+
+### D — Payment tampering
+* `POST /api/pay-request` and `POST /api/paytm/initiate` used to trust `finalAmount`/`discountPct` from the
+  request body. Any student could send `finalAmount: 1` to make a Rs 999 course look like a Rs 1 purchase
+  to the admin. Now: price and coupon discount are recomputed on the server via `resolveTrustedCheckoutAmount`;
+  the client's figures are ignored.
+* The admin notification caption also escaped `username` (was injected raw; could have caused layout issues).
+* Used payment UTRs are now persisted to `bot_settings` (before: a server restart wiped the replay-protection
+  set, allowing the same UTR to be reused for a second purchase).
+
+### E — Rate limits, error masking, body size, headers
+* Global: 300 req/min per verified user. Payment endpoints: 12/min. Reward spin/claim: 40/min.
+  Group join/preview: 10/min. Study routes: 20 KB body cap.
+* 5xx errors never send internal details (file paths, SQL errors, stack traces) to the browser.
+* Security headers on every response: `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`,
+  `Cross-Origin-Resource-Policy`, `Cache-Control: no-store` for `/api/*`, HSTS on HTTPS.
+
+### F — Chat at rest
+* Group chat messages are encrypted with AES-256-GCM before saving to MongoDB (key = sha256 of `CHAT_ENC_KEY`
+  env var, falls back to `BOT_TOKEN`; set `CHAT_ENC_KEY` in production). Old plaintext rows still decrypt
+  correctly (the `open()` helper passes through strings that don't start with `enc1:`).
+* User-entered text is stripped of control characters and bidi-override characters (used to disguise content
+  or spoof sender names).
+* Owner's Telegram ID removed from `GET /api/config` response.
+
+### H — Bot token leak in channel image URL (critical)
+`POST /api/force-join/check` returned the channel photo as `photoUrl: "https://api.telegram.org/file/bot<TOKEN>/..."`.
+Anyone who opened the app and looked at the network tab (or at the JSON response in a browser DevTools) could read
+the full bot token from that URL. With the token an attacker could send messages as the bot, access chats, delete
+content, block users, and take over the bot entirely.
+Fix: the token-containing URL is now stored only in the server-side cache under `_photoUrl` (never serialised to JSON).
+The API returns `/api/channel-photo?id=<chatId>` instead. A new proxy endpoint fetches the image bytes from Telegram
+server-side and streams them back with a strict content-type check; only `image/(jpeg|png|gif|webp)` bytes pass
+through. The bot token never leaves the server.
+
+### G — Internal API
+* `security.INTERNAL_TOKEN`: a 24-byte random secret generated at startup and held in `process.env`. The bot
+  uses this header to call its own API (e.g. `/api/refer/record`). Calls without the token and from a
+  non-loopback address are rejected.
+
+New files: `security.js`.
+
 ## Update 10: image cards on Free / Premium / Saved + daily motivation
 * Home "All" stays bento tiles. **Free, Premium and Saved** now show the classic cards WITH the batch image
   (the app's original `_batchCard`: image, heart, premium badge, lock overlay, Buy / Free Redeem / View Demo), 2 per row.

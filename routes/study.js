@@ -13,6 +13,7 @@
  */
 const express = require("express");
 const crypto = require("crypto");
+const security = require("../security");
 const mongoose = require("mongoose");
 const {
   StudyProfile, StudySubject, StudyTask, StudySession, StudyGroup, StudyMessage,
@@ -46,26 +47,8 @@ function setBot(bot) {
 const inviteLinkFor = (code) => (_botUsername ? `https://t.me/${_botUsername}?start=grp_${code}` : "");
 
 // ── Auth ────────────────────────────────────────────────────────────────────
-function verifyInitData(raw) {
-  if (!raw || !BOT_TOKEN) return null;
-  try {
-    const params = new URLSearchParams(String(raw));
-    const hash = params.get("hash");
-    if (!hash) return null;
-    params.delete("hash");
-    const check = Array.from(params.entries())
-      .sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join("\n");
-    const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
-    const expected = crypto.createHmac("sha256", secret).update(check).digest("hex");
-    const a = Buffer.from(expected), b = Buffer.from(hash);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    const authDate = Number(params.get("auth_date") || 0);
-    const now = Math.floor(Date.now() / 1000);
-    if (!authDate || authDate < now - AUTH_MAX_AGE_SEC || authDate > now + 300) return null;
-    const user = JSON.parse(params.get("user") || "{}");
-    return user && user.id ? user : null;
-  } catch (_) { return null; }
-}
+function verifyInitData(raw) { return security.getTgUser({ headers: { "x-tg-init-data": raw } }); }
+
 function auth(req, res, next) {
   const u = verifyInitData(req.headers["x-tg-init-data"]);
   if (!u) return res.status(401).json({ error: "Unauthorized" });
@@ -252,7 +235,7 @@ router.put("/profile", auth, wrap(async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 const subjectView = (s) => ({ id: String(s._id), name: s.name, color: s.color });
 const validColor = (c) => /^#[0-9a-fA-F]{6}$/.test(String(c || ""));
-const cleanName = (s, max) => String(s || "").replace(/\s+/g, " ").trim().slice(0, max);
+const cleanName = (s, max) => security.cleanText(String(s || "")).replace(/\s+/g, " ").trim().slice(0, max);
 
 router.post("/subjects", auth, wrap(async (req, res) => {
   const name = cleanName(req.body && req.body.name, 40);
@@ -693,7 +676,7 @@ router.delete("/groups/:id/members/:uid", auth, wrap(async (req, res) => {
 const lastPost = new Map();     // `${groupId}:${uid}` -> ms
 const msgView = (m, g, uid) => ({
   id: String(m._id), kind: m.kind, mine: m.userId === uid, userId: m.userId, name: m.name,
-  role: m.kind === "system" ? null : roleOf(g, m.userId), text: m.deleted ? "" : m.text, deleted: !!m.deleted, at: m.createdAt,
+  role: m.kind === "system" ? null : roleOf(g, m.userId), text: m.deleted ? "" : security.open(m.text), deleted: !!m.deleted, at: m.createdAt,
   reply: m.reply && m.reply.id && !m.deleted ? { id: String(m.reply.id), name: m.reply.name || "", text: m.reply.text || "" } : null,
 });
 
@@ -717,7 +700,7 @@ router.get("/groups/:id/messages", auth, wrap(async (req, res) => {
 router.post("/groups/:id/messages", auth, wrap(async (req, res) => {
   const ctx = await loadGroupFor(req, res); if (!ctx) return;
   const { g, role } = ctx;
-  const text = String((req.body && req.body.text) || "").replace(/\r/g, "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 500);
+  const text = security.cleanText(String((req.body && req.body.text) || "")).replace(/\r/g, "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 500);
   if (!text) return bad(res, "Message is empty");
   if (g.chatMode === "admins" && !isMod(role)) return bad(res, "Only admins can chat right now", 403);
   const me = g.members.find((x) => x.userId === req.uid);
@@ -735,7 +718,7 @@ router.post("/groups/:id/messages", auth, wrap(async (req, res) => {
   const rid = req.body && req.body.replyTo;
   if (rid && isId(rid)) {
     const target = await StudyMessage.findOne({ _id: rid, groupId: g._id });
-    if (target && target.kind === "text" && !target.deleted) reply = { id: target._id, name: target.name || "", text: String(target.text).slice(0, 100) };
+    if (target && target.kind === "text" && !target.deleted) reply = { id: target._id, name: target.name || "", text: security.open(target.text).slice(0, 100) };
   }
   const m = await StudyMessage.create({ groupId: g._id, userId: req.uid, name: realName(prof), text, ...(reply ? { reply } : {}) });
   res.json({ message: msgView(m.toObject(), g, req.uid) });
@@ -748,7 +731,7 @@ router.delete("/groups/:id/messages/:mid", auth, wrap(async (req, res) => {
   if (!m) return bad(res, "Not found", 404);
   const own = m.userId === req.uid;
   if (!own && !(isMod(ctx.role) && (m.kind === "system" || canModerate(ctx.g, ctx.role, m.userId) || !roleOf(ctx.g, m.userId)))) return bad(res, "Not allowed", 403);
-  m.deleted = true; m.text = "[deleted]"; await m.save();
+  m.deleted = true; m.text = security.seal("[deleted]"); await m.save();
   if (ctx.g.pinned && String(ctx.g.pinned.messageId) === String(m._id)) await StudyGroup.updateOne({ _id: ctx.g._id }, { $set: { pinned: { messageId: null, text: "" } } });
   res.json({ ok: true });
 }));
@@ -761,8 +744,8 @@ router.post("/groups/:id/pin", auth, wrap(async (req, res) => {
   if (!isId(mid)) return bad(res, "Bad id");
   const m = await StudyMessage.findOne({ _id: mid, groupId: ctx.g._id, deleted: false, kind: "text" });
   if (!m) return bad(res, "Message not found", 404);
-  await StudyGroup.updateOne({ _id: ctx.g._id }, { $set: { pinned: { messageId: m._id, text: m.text.slice(0, 200) } } });
-  res.json({ ok: true, pinned: { messageId: String(m._id), text: m.text.slice(0, 200) } });
+  await StudyGroup.updateOne({ _id: ctx.g._id }, { $set: { pinned: { messageId: m._id, text: security.open(m.text).slice(0, 200) } } });
+  res.json({ ok: true, pinned: { messageId: String(m._id), text: security.open(m.text).slice(0, 200) } });
 }));
 
 // Called on shutdown/deploy so running timers are saved instead of lost.
