@@ -1720,7 +1720,7 @@ async function loadRewardsSummary() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await fetch('/api/rewards/summary/' + uid);
+    var r = await fetchAuth('/api/rewards/summary/' + uid);
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Failed to load rewards');
     rewardsSummary = data;
@@ -1831,7 +1831,7 @@ async function redeemReferralAdsFree() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await fetch('/api/rewards/redeem-referral-adsfree', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: uid }) });
+    var r = await fetchAuth('/api/rewards/redeem-referral-adsfree', { method: 'POST', body: JSON.stringify({ userId: uid }) });
     var d = await r.json();
     if (!d.success) { toast(d.error || 'Redeem failed', 'error'); return; }
     toast('✨ ' + d.daysGranted + ' din ka Ads-Free mil gaya! 🎉', 'success');
@@ -1885,7 +1885,7 @@ async function openRewardModal(rewardType) {
   if (rewardType === 'batch24h' || rewardType === 'batch7d') {
     var uid = getUserId();
     try {
-      var r = await fetch('/api/rewards/eligible-batches/' + uid);
+      var r = await fetchAuth('/api/rewards/eligible-batches/' + uid);
       var data = await r.json();
       _rewardEligibleBatches = data.batches || [];
     } catch(e) {
@@ -2007,11 +2007,7 @@ async function confirmRedeem() {
     // Raw fetch (not apiFetch) so we can parse the server's clean {error:"..."}
     // JSON message ourselves — apiFetch's error path throws the raw response
     // text instead, which would show ugly unparsed JSON in the toast.
-    var res = await fetch('/api/rewards/redeem', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    var res = await fetchAuth('/api/rewards/redeem', { method: 'POST', body: JSON.stringify(payload) });
     var result = await res.json();
     if (!res.ok) throw new Error(result.error || 'Redeem failed. Please try again.');
 
@@ -2049,7 +2045,7 @@ async function openRewardHistory() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await fetch('/api/rewards/history/' + uid);
+    var r = await fetchAuth('/api/rewards/history/' + uid);
     var data = await r.json();
     var history = data.history || [];
     if (!history.length) {
@@ -2089,7 +2085,7 @@ async function loadSpinStatus() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await fetch('/api/spin/status/' + uid);
+    var r = await fetchAuth('/api/spin/status/' + uid);
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Failed to load spin status');
     spinStatus = data;
@@ -2182,7 +2178,7 @@ async function startSpin() {
 
   // 1. Get a fresh spin token
   try {
-    var r = await fetch('/api/spin/token/' + uid, { method: 'POST' });
+    var r = await fetchAuth('/api/spin/token/' + uid, { method: 'POST' });
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Could not start spin');
     _spinToken = data.token;
@@ -2238,11 +2234,7 @@ async function startSpin() {
   if (btn) btn.innerHTML = '<i class="ti ti-loader-2" style="animation:spin 0.8s linear infinite;display:inline-block"></i> Spinning...';
 
   try {
-    var r2 = await fetch('/api/spin/claim/' + uid, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: _spinToken }),
-    });
+    var r2 = await fetchAuth('/api/spin/claim/' + uid, { method: 'POST', body: JSON.stringify({ token: _spinToken }) });
     var data2 = await r2.json();
     if (!r2.ok) throw new Error(data2.error || 'Spin failed');
 
@@ -2583,6 +2575,18 @@ async function apiFetch(url, method, body) {
     if (e.name === 'AbortError') throw new Error('Request timed out. Please check your connection and try again.');
     throw e;
   }
+}
+
+// fetchAuth: same interface as fetch() but always includes the Telegram initData header.
+// Use this for every /api/ call that needs Telegram auth. The original apiFetch() is for
+// calls that also auto-JSON the response; fetchAuth is for code that uses r.ok + r.json() directly.
+function fetchAuth(url, options) {
+  options = Object.assign({}, options);
+  options.headers = Object.assign(
+    { 'Content-Type': 'application/json', 'x-tg-init-data': tg ? tg.initData : '' },
+    options.headers || {}
+  );
+  return fetch(url, options);
 }
 
 function _adminTabAllowed(name) {
@@ -3538,7 +3542,7 @@ async function applyCoupon() {
   btn.disabled = true; btn.textContent = '...';
   cs.className = 'pay-coupon-status'; cs.textContent = '';
   try {
-    var r = await fetch('/api/coupons/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, batchId: _payBatchId }) });
+    var r = await fetchAuth('/api/coupons/validate', { method: 'POST', body: JSON.stringify({ code, batchId: _payBatchId }) });
     var d = await r.json();
     if (!r.ok) {
       _payAppliedCoupon = null;
@@ -3573,7 +3577,7 @@ async function applyCouponPaytm() {
   btn.disabled = true; btn.textContent = '...';
   cs.className = 'pay-coupon-status'; cs.textContent = '';
   try {
-    var r = await fetch('/api/coupons/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, batchId: _payBatchId }) });
+    var r = await fetchAuth('/api/coupons/validate', { method: 'POST', body: JSON.stringify({ code, batchId: _payBatchId }) });
     var d = await r.json();
     if (!r.ok) {
       _payAppliedCoupon = null;
@@ -3618,7 +3622,7 @@ async function payWithPaytm() {
       discountPct: _payAppliedCoupon ? _payAppliedCoupon.discountPct : null,
       finalAmount: _payAppliedCoupon ? _payAppliedCoupon.finalAmount : null,
     };
-    var r = await fetch('/api/paytm/initiate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    var r = await fetchAuth('/api/paytm/initiate', { method: 'POST', body: JSON.stringify(payload) });
     var d = await r.json();
     if (!d.success) throw new Error((d.error && d.error.message) || 'Could not start checkout');
     var data = d.data;
@@ -3648,7 +3652,7 @@ async function applyCouponRazorpay() {
   btn.disabled = true; btn.textContent = '...';
   cs.className = 'pay-coupon-status'; cs.textContent = '';
   try {
-    var r = await fetch('/api/coupons/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, batchId: _payBatchId }) });
+    var r = await fetchAuth('/api/coupons/validate', { method: 'POST', body: JSON.stringify({ code, batchId: _payBatchId }) });
     var d = await r.json();
     if (!r.ok) {
       _payAppliedCoupon = null;
@@ -3865,11 +3869,7 @@ async function submitPayment() {
       discountPct: _payAppliedCoupon ? _payAppliedCoupon.discountPct : null,
       finalAmount: _payAppliedCoupon ? _payAppliedCoupon.finalAmount : null,
     };
-    var r = await fetch('/api/pay-request', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    var r = await fetchAuth('/api/pay-request', { method: 'POST', body: JSON.stringify(payload) });
     var d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Failed');
     if (d.autoApproved) {
@@ -4137,7 +4137,7 @@ async function _loadWatchedLectures() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await fetch('/api/watched/' + uid);
+    var r = await fetchAuth('/api/watched/' + uid);
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Failed to load watched lectures');
     _watchedLectures = {};
@@ -4172,11 +4172,7 @@ function isLectureWatched(lid) {
 function _syncWatchedToServer(lid, watched) {
   var uid = getUserId();
   if (!uid) return;
-  fetch('/api/watched/' + uid, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ lectureId: lid, watched: watched }),
-  }).catch(function (e) { console.error('Watched sync error:', e); });
+  fetchAuth('/api/watched/' + uid, { method: 'POST', body: JSON.stringify({ lectureId: lid, watched: watched }) }).catch(function (e) { console.error('Watched sync error:', e); });
 }
 
 // Called automatically when the user taps the actual "Lecture" open button
@@ -4318,7 +4314,7 @@ function hasAccess() {
 // batches, via the ADS_FREE_PLAN_IDS sentinel "batchId"s.
 async function loadAdsFreeStatus() {
   try {
-    var r = await fetch('/api/adsfree/status?userId=' + encodeURIComponent(getUserId()));
+    var r = await fetchAuth('/api/adsfree/status?userId=' + encodeURIComponent(getUserId()));
     var d = await r.json();
     if (d.success) {
       window._adsFreeActive = !!d.data.active;
@@ -4444,7 +4440,7 @@ async function loadAccess() {
   // Verify with server in background
   try {
     userId = getUserId();
-    var r = await fetch('/api/access/' + userId);
+    var r = await fetchAuth('/api/access/' + userId);
     var data = await r.json();
     if (typeof data.claimsToday === 'number') claimsToday = data.claimsToday;
     if (data.hasAccess && data.expiresAt) {
@@ -4460,7 +4456,7 @@ async function loadAccess() {
 async function grantAccessDB() {
   try {
     userId = getUserId();
-    var r = await fetch('/api/access/' + userId, { method: 'POST' });
+    var r = await fetchAuth('/api/access/' + userId, { method: 'POST' });
     var data = await r.json();
     if (data.expiresAt) accessExpiresAt = data.expiresAt;
   } catch(e) {}
@@ -4754,7 +4750,7 @@ async function watchAd() {
   // Get one-time token from server
   try {
     userId = getUserId();
-    var r = await fetch('/api/access/token/' + userId, { method: 'POST' });
+    var r = await fetchAuth('/api/access/token/' + userId, { method: 'POST' });
     var data = await r.json();
     if (typeof data.claimsToday === 'number') claimsToday = data.claimsToday;
     if (!data.token) throw new Error(data.error || 'No token');
@@ -4839,11 +4835,7 @@ async function claimAccess() {
   try {
     userId = getUserId();
     // Send claim request to server with token
-    var r = await fetch('/api/access/claim/' + userId, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: _adToken })
-    });
+    var r = await fetchAuth('/api/access/claim/' + userId, { method: 'POST', body: JSON.stringify({ token: _adToken }) });
     var data = await r.json();
     if (!data.hasAccess) throw new Error(data.error || 'Claim failed');
 
@@ -4915,11 +4907,7 @@ async function checkForceJoin() {
   }
 
   try {
-    var r = await fetch('/api/force-join/check', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId }),
-    });
+    var r = await fetchAuth('/api/force-join/check', { method: 'POST', body: JSON.stringify({ userId }) });
     var data = await r.json();
     _fjChannels = data.channels || [];
 
@@ -5001,11 +4989,7 @@ async function verifyForceJoin() {
   }
 
   try {
-    var r = await fetch('/api/force-join/check', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId }),
-    });
+    var r = await fetchAuth('/api/force-join/check', { method: 'POST', body: JSON.stringify({ userId }) });
     var data = await r.json();
     _fjChannels = data.channels || [];
     _renderFjChannels();
@@ -5865,7 +5849,7 @@ async function loadReferStats() {
 
   // Fetch stats from server
   try {
-    var r = await fetch('/api/refer/stats/' + uid);
+    var r = await fetchAuth('/api/refer/stats/' + uid);
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Failed to load stats');
     var countEl = document.getElementById('referCount');
@@ -5917,7 +5901,7 @@ async function loadGiveawayStatus() {
   var referCard = document.getElementById('referLinkCard');
   if (!uid || !card) return;
   try {
-    var r = await fetch('/api/giveaway/status/' + uid);
+    var r = await fetchAuth('/api/giveaway/status/' + uid);
     var data = await r.json();
     if (!data.active) { card.style.display = 'none'; if (referCard) referCard.style.display = ''; return; }
     card.style.display = '';
@@ -5998,7 +5982,7 @@ async function maybeShowGiveawayAd() {
   var uid = getUserId();
   if (!uid) return false;
   try {
-    var r = await fetch('/api/giveaway/status/' + uid);
+    var r = await fetchAuth('/api/giveaway/status/' + uid);
     var data = await r.json();
     if (!data.active || data.participating || !data.giveawayId) return false;
     var dismissKey = 'giveawayAdDismissed_' + data.giveawayId;

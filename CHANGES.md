@@ -1,5 +1,21 @@
 # EduBot update: Study tab, multi-select lectures, new backend
 
+## Update 13: Watch Ad / Spin — 401 Unauthorized fix
+Root cause: 20+ `/api/` calls in `public/index.html` used raw `fetch()` instead of `apiFetch()`.
+`apiFetch` is the wrapper that adds `x-tg-init-data: <Telegram initData>` to every request.
+Raw `fetch()` sent no Telegram auth header at all, so the new `router.param('userId', _denyUnlessSelf)`
+guard rejected them with 401 Unauthorized.
+
+Affected routes (now all use `fetchAuth`):
+  spin status/token/claim, access status/token/claim, rewards summary/redeem/eligible-batches/history,
+  watched lectures GET/POST, adsfree status, refer stats, giveaway status,
+  force-join/check (×2), coupons/validate (×3), paytm/initiate, pay-request.
+
+Fix: added `fetchAuth(url, options)` helper in `index.html` — identical interface to `fetch()` but always
+merges `Content-Type: application/json` and `x-tg-init-data` into the request headers. All 20+ affected
+calls now use `fetchAuth` instead of `fetch`. The three calls that already had an explicit `x-tg-init-data`
+header (`admin/me`, `razorpay/create-order`, `razorpay/verify`) are left unchanged.
+
 ## Update 12: Deep security audit (round 2 — "treat it as someone else's project")
 
 **A. Bot token leak in channel photo URL — critical (from Update 11)**
