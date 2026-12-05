@@ -1938,7 +1938,23 @@ async function startBot() {
       if (param.startsWith("B")) {
         try {
           const batch = db.bulkBatch.findByCode(param);
-          if (!batch) return bot.sendMessage(chatId, `File not found. Link may be invalid.`);
+          if (!batch) return bot.sendMessage(chatId, `❌ Link invalid or already used. Please request the files again from the app.`);
+
+          // ── SECURITY: user-binding check ──────────────────────────────────
+          // Temp bulk batches created by the multi-select (prefix ms_) are tied to the
+          // requesting student. If someone else gets hold of the link they must not receive
+          // the files, especially for premium lectures.
+          const batchOwner = String(batch.user_id || '').replace(/^ms_/, '');
+          if (batch.user_id && batch.user_id.startsWith('ms_') && batchOwner && batchOwner !== String(userId)) {
+            return bot.sendMessage(chatId, `❌ This link was generated for a different account. Please request the files from your own app.`);
+          }
+
+          // ── Single-use: delete the temp batch immediately ─────────────────
+          // Even if delivery fails partway through, the code is consumed so it cannot be
+          // replayed. The user can always generate a fresh link from the app.
+          if (batch.user_id && batch.user_id.startsWith('ms_')) {
+            try { db.getDb().prepare('DELETE FROM bulk_batches WHERE batch_code=? COLLATE NOCASE').run(param); } catch (_) {}
+          }
           let hasVideo = false, failedCount = 0, limitBlockedCount = 0, totalEvicted = 0;
           for (const f of batch.files) {
             const isVideoFile = f.file_type==="video"||f.file_type==="video_note";

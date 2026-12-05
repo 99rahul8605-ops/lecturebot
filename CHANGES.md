@@ -1,5 +1,22 @@
 # EduBot update: Study tab, multi-select lectures, new backend
 
+## Update 14: Deep link single-use and user-bound (network tab attack fixed)
+Problem: `POST /api/lectures/send` returns a deep link `t.me/Bot?start=BS_xyz` in the response body.
+Anyone watching the network tab could copy this link and open it themselves — the bot had no check
+that the person clicking the link was the one who requested it.
+
+Fix:
+1. User-binding: when the bot processes a `BS_` start param, it checks that the clicking user's
+   Telegram ID matches the `user_id` stored in the bulk batch (`ms_<userId>` prefix). If they
+   don't match, the bot rejects the request with a clear message.
+2. Single-use: the temp bulk batch is deleted from the DB immediately when the bot processes it,
+   before sending any files. Even if someone gets the link later, it's already gone.
+3. TTL reduced from 24h to 1h (redundant now since single-use, but safety net for unused links).
+
+Network-tab visibility: HTTPS encrypts the connection so the network is safe, but the browser's
+DevTools can always inspect its own requests. The real fix is making the token worthless for
+anyone else — which user-binding + single-use achieves.
+
 ## Update 13: Watch Ad / Spin — 401 Unauthorized fix
 Root cause: 20+ `/api/` calls in `public/index.html` used raw `fetch()` instead of `apiFetch()`.
 `apiFetch` is the wrapper that adds `x-tg-init-data: <Telegram initData>` to every request.
