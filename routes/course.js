@@ -2233,7 +2233,7 @@ router.post('/lectures/send', async (req, res) => {
 
 // Temporary multi-send batches are only needed for a few minutes: purge after 24h.
 const _multiPurge = setInterval(() => {
-  try { db.getDb().prepare("DELETE FROM bulk_batches WHERE user_id LIKE 'ms_%' AND created_at < ?").run(Date.now() - 24 * 3600 * 1000); }
+  try { db.getDb().prepare("DELETE FROM bulk_batches WHERE user_id LIKE 'ms_%' AND created_at < ?").run(Date.now() - 1 * 3600 * 1000); }  // 1h TTL: single-use anyway
   catch (e) { /* table not ready yet — try again next hour */ }
   const cutoff = Date.now() - 60000;
   for (const [u, arr] of _multiSendHits) if (!arr.some((t) => t > cutoff)) _multiSendHits.delete(u);
