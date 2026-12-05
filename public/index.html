@@ -331,7 +331,8 @@ body.ready{transition:none}
 .access-card-header i{font-size:48px;display:block;margin-bottom:12px}
 .access-card-header h2{font-size:18px;font-weight:700;margin-bottom:6px}
 .access-card-header p{font-size:13px;color:var(--text2);line-height:1.5}
-.countdown-box{padding:20px;text-align:center;background:linear-gradient(135deg,#0f1a2e,#0a0e1a)}
+.countdown-box{padding:20px;text-align:center;background:var(--surface);border-top:1px solid var(--border)}
+body:not(.light-mode) .countdown-box{background:linear-gradient(135deg,#0f1a2e,#0a0e1a);border-top:0}
 .countdown-time{font-size:42px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums;letter-spacing:2px}
 .countdown-label{font-size:12px;color:var(--text2);margin-top:4px}
 .countdown-bar{height:4px;background:var(--surface3);border-radius:2px;margin:12px 20px 0;overflow:hidden}

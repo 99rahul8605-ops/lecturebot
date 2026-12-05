@@ -26,7 +26,7 @@
 /* timer */
 .st-ring{position:relative;width:260px;height:260px;align-self:center;margin:6px 0}
 .st-ring svg{width:100%;height:100%}
-.st-ring-bg{fill:none;stroke:var(--surface3);stroke-width:12}
+.st-ring-bg{fill:none;stroke:rgba(127,122,112,0.28);stroke-width:12}
 .st-ring-fg{fill:none;stroke:var(--accent);stroke-width:12;stroke-linecap:round;transition:stroke-dashoffset .9s linear}
 .st-ring-fg.st-break{stroke:var(--green)}
 .st-ring-in{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
@@ -57,7 +57,7 @@
 .st-dark .st-muted,.st-dark small{color:#B5AFA2}
 .st-eyebrow{font-size:11px;font-weight:800;letter-spacing:1px;color:var(--st-lime)}
 .st-big-n{font-size:30px;font-weight:800;letter-spacing:-.5px;line-height:1.1}
-.st-mini-ring{position:relative;width:92px;height:92px;flex-shrink:0}.st-mini-ring svg{width:100%;height:100%}.st-dark .st-ring-bg{stroke:#35322A}.st-dark .st-ring-fg{stroke:var(--st-lime)}
+.st-mini-ring{position:relative;width:92px;height:92px;flex-shrink:0}.st-mini-ring svg{width:100%;height:100%}.st-dark .st-ring-bg{stroke:rgba(255,255,255,0.15)}.st-dark .st-ring-fg{stroke:var(--st-lime)}
 .st-mini-ring b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:20px}
 .st-btn-sm{min-height:40px;padding:0 14px;border:0;border-radius:20px;background:#35322A;color:#F4F1EA;font-size:13px;font-weight:700}
 .st-btn-acc{display:flex;align-items:center;gap:6px;min-height:40px;padding:0 16px 0 12px;border:0;border-radius:20px;background:var(--accent);color:var(--on-accent,#fff);font-size:13px;font-weight:800}
@@ -188,6 +188,6 @@ body.kb-open.st-chat-mode .st-gseg{display:none}
 
 /* ══ Timer tab = dark focus mode (design): same components, dark tokens scoped to the page ══ */
 #page-study.st-timer-dark{--bg:#17150F;--surface:#25221B;--surface2:#25221B;--surface3:#25221B;--text:#F4F1EA;--text2:#A8A196;--text3:#6B665B;--border:#2B2820;--accent:#D4F25C;--on-accent:#17150F}
-#page-study.st-timer-dark .st-ring-bg{stroke:#2B2820}
+#page-study.st-timer-dark .st-ring-bg{stroke:rgba(255,255,255,0.15)}
 #page-study.st-timer-dark .st-seg button.on{background:#D4F25C;color:#17150F}
 body.st-focus .bottom-nav{background:#25221B}
