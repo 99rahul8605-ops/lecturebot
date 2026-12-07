@@ -57,13 +57,17 @@ const PAYMENT_GROUP_ID = process.env.PAYMENT_GROUP_ID ? parseInt(process.env.PAY
 // so logs don't clutter the owner's DM or the payments group. Optional — if
 // unset, logging is silently skipped.
 const LOGS_GROUP_ID = process.env.LOGS_GROUP_ID ? parseInt(process.env.LOGS_GROUP_ID) : null;
+// Monetag ad zone — kept as an env var (not hardcoded in index.html) so it can
 // be swapped without touching frontend code. Defaults to the zone already live
+// in production. The Monetag SDK creates a global function named `show_<zone>`,
 // so the frontend reads this from /api/config and builds that function name
-// AD_PROVIDER env var: "adsgram" (default) or "none" (disables rewarded ads).
+// dynamically rather than hardcoding it — see _monetagShow() in index.html.
+const MONETAG_ZONE_ID = process.env.MONETAG_ZONE_ID || "11502469";
+// Choose one ad provider via environment variables. Monetag remains available.
 // Temporary moderation pause, default enabled. ADS_PAUSED=false restores configured provider.
 const ADS_PAUSED = String(process.env.ADS_PAUSED || "true").toLowerCase() !== "false";
 const _configuredAdProvider = (process.env.AD_PROVIDER || "adsgram").toLowerCase();
-const AD_PROVIDER = ADS_PAUSED ? "none" : (["adsgram","none"].includes(_configuredAdProvider) ? _configuredAdProvider : "adsgram");
+const AD_PROVIDER = ADS_PAUSED ? "none" : (["adsgram", "monetag", "none"].includes(_configuredAdProvider) ? _configuredAdProvider : "adsgram");
 const ADSGRAM_BLOCK_ID = String(process.env.ADSGRAM_BLOCK_ID || "57682").trim();
 const CONTACT_LINK = process.env.CONTACT_LINK || "";
 
@@ -1107,7 +1111,7 @@ app.get("/health", (req, res) => {
 app.get("/api/config", (req, res) => {
   const fj = (process.env.FORCE_JOIN_CHANNELS||"").split(",").map(s=>s.trim()).filter(Boolean);
   const adsFreePlans = getAdsFreePlans();
-  res.json({ maxActiveVideos: MAX_ACTIVE_VIDEOS, dailyVideoLimit: DAILY_VIDEO_LIMIT, botUsername: BOT_USERNAME||"", forceJoinRequired: fj.length>0, upiId: UPI_ID||"", upiName: UPI_NAME||"", contactLink: CONTACT_LINK||`https://t.me/${BOT_USERNAME}`, paymentProvider: PAYMENT_PROVIDER, razorpayKeyId: RAZORPAY_KEY_ID||"", adProvider: AD_PROVIDER, adsPaused: ADS_PAUSED, adsgramBlockId: ADSGRAM_BLOCK_ID, adsFreeWeeklyPrice: adsFreePlans.ADSFREEWEEKLY.price, adsFreeMonthlyPrice: adsFreePlans.ADSFREEPLAN.price });
+  res.json({ maxActiveVideos: MAX_ACTIVE_VIDEOS, dailyVideoLimit: DAILY_VIDEO_LIMIT, botUsername: BOT_USERNAME||"", forceJoinRequired: fj.length>0, upiId: UPI_ID||"", upiName: UPI_NAME||"", contactLink: CONTACT_LINK||`https://t.me/${BOT_USERNAME}`, paymentProvider: PAYMENT_PROVIDER, razorpayKeyId: RAZORPAY_KEY_ID||"", monetagZoneId: MONETAG_ZONE_ID, adProvider: AD_PROVIDER, adsPaused: ADS_PAUSED, adsgramBlockId: ADSGRAM_BLOCK_ID, adsFreeWeeklyPrice: adsFreePlans.ADSFREEWEEKLY.price, adsFreeMonthlyPrice: adsFreePlans.ADSFREEPLAN.price });
 });
 
 // Whether this user currently has an active Ads-Free subscription, and when it
@@ -1743,13 +1747,45 @@ app.post("/api/razorpay/webhook", async (req, res) => {
     console.error("Razorpay webhook error:", err.message);
     return res.status(500).send("error");
   }
-});// proxy technique (serving the SDK same-origin to dodge ad-blockers) was// shows the proxy wasn't actually the cause.
-//// this is a plain reverse-proxy of their static sdk.js file. Same idea though:
+});
+
+// ── Monetag SDK proxy ────────────────────────────────────────────────────────
+// TEMP: currently NOT used by index.html — loadMonetagSdk() there was switched
+// to load directly from https://libtl.com/sdk.js to A/B test whether this
+// proxy technique (serving the SDK same-origin to dodge ad-blockers) was
+// getting flagged by Monetag's traffic-quality systems and suppressing CPM.
+// Route kept alive and ready — just point s.src back to '/mn-sdk.js' in
+// index.html's loadMonetagSdk() to restore ad-blocker resistance if the test
+// shows the proxy wasn't actually the cause.
+//
+// Monetag doesn't offer a signed server-to-server API like HilltopAds does —
+// this is a plain reverse-proxy of their static sdk.js file. Same idea though:
 // serving it from our own domain means both hostname-based blocklist rules
-// AND DNS-level ad-blocking (Private DNS resolvers like AdGuard/NextDNS that// own domain was never on any such blocklist.
-// Cached briefly so we're not re-fetching it on every page load, but shortlet mnSdkCache = null; // { code, fetchedAt }
+// AND DNS-level ad-blocking (Private DNS resolvers like AdGuard/NextDNS that
+// refuse to resolve libtl.com at all) won't catch this request, since our
+// own domain was never on any such blocklist.
+// Cached briefly so we're not re-fetching it on every page load, but short
+// enough that we pick up any update Monetag pushes to the script fairly soon.
+let mnSdkCache = null; // { code, fetchedAt }
 const MN_SDK_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
+app.get("/mn-sdk.js", async (req, res) => {
+  res.set("Content-Type", "application/javascript");
+  try {
+    if (mnSdkCache && Date.now() - mnSdkCache.fetchedAt < MN_SDK_CACHE_TTL_MS) {
+      return res.send(mnSdkCache.code);
+    }
+    const upstream = await fetch("https://libtl.com/sdk.js");
+    const code = await upstream.text();
+    if (code) mnSdkCache = { code, fetchedAt: Date.now() };
+    res.send(code);
+  } catch (err) {
+    console.error("Monetag SDK proxy error:", err.message);
+    // Fall back to last known-good copy rather than breaking the watch-ad
+    // flow entirely if libtl.com is briefly unreachable.
+    res.send(mnSdkCache ? mnSdkCache.code : "");
+  }
+});
 
 app.use(express.static(path.join(__dirname, "public")));
 app.get("*", (req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
