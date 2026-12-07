@@ -153,6 +153,19 @@
     document.body.appendChild(el);
   }
 
+  function openBotDmDirect() {
+    var tg = window.Telegram && window.Telegram.WebApp;
+    var uname = window._botUsername || '';
+    if (!uname) {
+      if (tg && typeof tg.close === 'function') tg.close();
+      return;
+    }
+    var url = 'https://t.me/' + uname;
+    if (tg && typeof tg.openTelegramLink === 'function') tg.openTelegramLink(url);
+    else if (tg && typeof tg.openLink === 'function') tg.openLink(url, { try_instant_view: false });
+    else window.open(url, '_blank');
+  }
+
   function showDmPopup(title, subtitle) {
     var existing = $('stDbDmPopup');
     if (existing) existing.remove();
@@ -173,7 +186,7 @@
       if (ev.target === el || ev.target.id === 'dbDmClose') el.remove();
       else if (ev.target.id === 'dbDmOpenBot') {
         el.remove();
-        if (typeof window.openBotChat === 'function') window.openBotChat();
+        openBotDmDirect();
       }
     });
     document.body.appendChild(el);
