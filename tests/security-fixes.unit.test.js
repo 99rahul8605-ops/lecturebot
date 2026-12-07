@@ -203,4 +203,34 @@ describe("Root Security Fixes — Models, Study Isolation & Moderation", () => {
     const rewardView = courseRouter.publicBatchView(premBatch, "888", new Set(["b2"]));
     assert.equal(rewardView.subjects[0].chapters[0].lectures[0].link, "srv0");
   });
+
+  it("rejects unauthenticated GET /announcements with 401", () => {
+    const courseRouter = require("../routes/course");
+    const layer = courseRouter.stack.find((l) => l.route && l.route.path === "/announcements" && l.route.methods.get);
+    assert.ok(layer, "/announcements GET route must exist");
+    let statusCode = 200;
+    let body = null;
+    const fakeRes = {
+      status(code) { statusCode = code; return this; },
+      json(obj) { body = obj; return this; },
+    };
+    layer.route.stack[0].handle({ headers: {}, query: {} }, fakeRes);
+    assert.equal(statusCode, 401);
+    assert.ok(body && /unauthorized/i.test(body.error));
+  });
+
+  it("rejects unauthenticated POST /security/client-event with 401", () => {
+    const courseRouter = require("../routes/course");
+    const layer = courseRouter.stack.find((l) => l.route && l.route.path === "/security/client-event" && l.route.methods.post);
+    assert.ok(layer, "/security/client-event POST route must exist");
+    let statusCode = 200;
+    let body = null;
+    const fakeRes = {
+      status(code) { statusCode = code; return this; },
+      json(obj) { body = obj; return this; },
+    };
+    layer.route.stack[0].handle({ headers: {}, body: { type: "devtools_shortcut" } }, fakeRes);
+    assert.equal(statusCode, 401);
+    assert.ok(body && /unauthorized/i.test(body.error));
+  });
 });

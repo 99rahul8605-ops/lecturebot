@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@2.44.0/tabler-icons.min.css">
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{-webkit-touch-callout:none}
 :root{
   --bg:#0a0e1a;--surface:#111827;--surface2:#1a2235;--surface3:#1e2d45;
   --accent:#4f8ef7;--accent2:#7c5cbf;
@@ -1145,6 +1146,194 @@ body:not(.light-mode) .countdown-box{background:#1A1812;border-top:1px solid #2B
 
 <script>
 var tg = window.Telegram && window.Telegram.WebApp;
+(function () {
+  var _safeFetch = window.fetch.bind(window);
+  var _safeInitData = (tg && tg.initData) ? String(tg.initData) : '';
+  var _platform = (tg && tg.platform) ? String(tg.platform) : 'unknown';
+  var _reported = {};
+  var _guardActivated = false;
+  var _baseIsOwner = false;
+  var _baseIsAdmin = false;
+  var _basePermsJson = '[]';
+  var _fnRefs = null;
+  var _dbgSmallHits = 0;
+
+  function _reportSec(type, detail) {
+    try {
+      if (!_safeInitData) return;
+      var key = type + ':' + String(detail || '').slice(0, 60);
+      var now = Date.now();
+      if (_reported[key] && now - _reported[key] < 45000) return;
+      if (Object.keys(_reported).length > 80) _reported = {};
+      _reported[key] = now;
+      _safeFetch('/api/security/client-event', {
+        method: 'POST',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json', 'x-tg-init-data': _safeInitData },
+        body: JSON.stringify({
+          type: type,
+          detail: String(detail || '').slice(0, 160),
+          platform: _platform,
+        }),
+      }).catch(function () {});
+    } catch (_) {}
+  }
+
+  // Disable right-click context menu & image dragging across the Mini App.
+  document.addEventListener('contextmenu', function (e) { e.preventDefault(); }, true);
+  document.addEventListener('dragstart', function (e) {
+    if (e.target && e.target.tagName === 'IMG') e.preventDefault();
+  }, true);
+
+  // Block & report DevTools / View-Source keyboard shortcuts.
+  document.addEventListener('keydown', function (e) {
+    var k = String(e.key || '').toUpperCase();
+    var ctrlOrCmd = !!(e.ctrlKey || e.metaKey);
+    if (e.key === 'F12' || e.keyCode === 123) {
+      e.preventDefault(); e.stopPropagation();
+      _reportSec('devtools_shortcut', 'Pressed F12');
+      return;
+    }
+    if (ctrlOrCmd && e.shiftKey && (k === 'I' || k === 'J' || k === 'C' || k === 'K')) {
+      e.preventDefault(); e.stopPropagation();
+      _reportSec('devtools_shortcut', 'Pressed Ctrl/Cmd+Shift+' + k);
+      return;
+    }
+    if (ctrlOrCmd && e.altKey && (k === 'I' || k === 'J' || k === 'C' || k === 'U')) {
+      e.preventDefault(); e.stopPropagation();
+      _reportSec('devtools_shortcut', 'Pressed Cmd/Ctrl+Opt+' + k);
+      return;
+    }
+    if (ctrlOrCmd && !e.shiftKey && !e.altKey && k === 'U') {
+      e.preventDefault(); e.stopPropagation();
+      _reportSec('devtools_shortcut', 'Pressed Ctrl/Cmd+U');
+      return;
+    }
+    if (ctrlOrCmd && !e.shiftKey && !e.altKey && k === 'S') {
+      e.preventDefault();
+    }
+  }, true);
+
+  // Report JavaScript CSP violations (e.g., console eval / Function / blocked script injection).
+  document.addEventListener('securitypolicyviolation', function (e) {
+    try {
+      var dir = String((e && e.violatedDirective) || '');
+      var uri = String((e && e.blockedURI) || '');
+      if (!dir || dir.indexOf('script-src') !== 0) return;
+      if (/^(chrome-extension|moz-extension|safari-extension|safari-web-extension):/i.test(uri)) return;
+      _reportSec('csp_violation', dir + ': ' + (uri || 'inline/eval').slice(0, 90));
+    } catch (_) {}
+  });
+
+  // Watch for unauthorized dynamic <script> injections after initial scripts finish parsing.
+  function _startDomScriptWatcher() {
+    if (typeof MutationObserver === 'undefined' || !document.documentElement) return;
+    var ALLOWED_HOSTS = ['https://telegram.org/', 'https://checkout.razorpay.com/', 'https://sad.adsgram.ai/', 'https://libtl.com/'];
+    var mo = new MutationObserver(function (muts) {
+      for (var i = 0; i < muts.length; i++) {
+        var added = muts[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          var node = added[j];
+          if (!node || node.nodeType !== 1 || node.tagName !== 'SCRIPT') continue;
+          var src = String(node.getAttribute('src') || node.src || '').trim();
+          if (src) {
+            var ok = src.indexOf(location.origin + '/') === 0 || src.indexOf('/mn-sdk.js') === 0;
+            for (var h = 0; !ok && h < ALLOWED_HOSTS.length; h++) {
+              if (src.indexOf(ALLOWED_HOSTS[h]) === 0) ok = true;
+            }
+            if (!ok) _reportSec('script_injection', 'Injected script src: ' + src.slice(0, 100));
+          } else {
+            var txt = String(node.textContent || '').trim();
+            if (txt && (_adsPaused !== false || /(initData|isOwner|isAdmin|adminPermissions|apiFetch|fetchAuth|localStorage|eval\s*\(|Function\s*\(|document\.cookie|\bbatches\b)/i.test(txt))) {
+              _reportSec('script_injection', 'Injected inline script (' + txt.length + ' chars)');
+            }
+          }
+        }
+      }
+    });
+    mo.observe(document.documentElement, { childList: true, subtree: true });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', _startDomScriptWatcher, { once: true });
+  } else {
+    _startDomScriptWatcher();
+  }
+
+  window.__activateSecGuard = function (roleSnap) {
+    if (_guardActivated) return;
+    _guardActivated = true;
+    _baseIsOwner = !!(roleSnap && roleSnap.isOwner);
+    _baseIsAdmin = !!(roleSnap && roleSnap.isAdmin);
+    _basePermsJson = JSON.stringify(Array.isArray(adminPermissions) ? adminPermissions : []);
+    _fnRefs = {
+      fetch: window.fetch,
+      apiFetch: window.apiFetch,
+      fetchAuth: window.fetchAuth,
+      openBatch: window.openBatch,
+      hasAccess: window.hasAccess,
+      canBypassRestrictions: window.canBypassRestrictions,
+      checkAdminAccess: window.checkAdminAccess,
+    };
+
+    var isDesktop = ['tdesktop', 'weba', 'web', 'macos', 'unigram'].indexOf(_platform.toLowerCase()) >= 0;
+    setInterval(function () {
+      try {
+        // 1. Runtime JS tampering detection (role flags, core functions, security gate elements)
+        if (!_baseIsOwner) {
+          if (!!window.isOwner !== _baseIsOwner || !!window.isAdmin !== _baseIsAdmin || JSON.stringify(window.adminPermissions || []) !== _basePermsJson) {
+            _reportSec('js_tamper', 'Modified role state via JS');
+            window.isOwner = _baseIsOwner;
+            window.isAdmin = _baseIsAdmin;
+          }
+          if (_fnRefs) {
+            var fnKeys = Object.keys(_fnRefs);
+            for (var i = 0; i < fnKeys.length; i++) {
+              var fnName = fnKeys[i];
+              if (window[fnName] !== _fnRefs[fnName]) {
+                _reportSec('js_tamper', 'Hooked/modified window.' + fnName);
+                try { window[fnName] = _fnRefs[fnName]; } catch (_) {}
+              }
+            }
+          }
+          var gates = ['tgOnlyGate', 'banGate', 'maintenanceGate', 'forceJoinGate'];
+          for (var g = 0; g < gates.length; g++) {
+            if (!document.getElementById(gates[g])) {
+              _reportSec('js_tamper', 'Removed DOM gate #' + gates[g]);
+            }
+          }
+        }
+
+        // 2. DevTools docked panel & debugger pause check (non-owners only, foreground visible tab)
+        if (!_baseIsOwner && document.visibilityState === 'visible') {
+          if (isDesktop) {
+            var dw = (window.outerWidth || 0) - (window.innerWidth || 0);
+            var dh = (window.outerHeight || 0) - (window.innerHeight || 0);
+            if (dw > 220 || dh > 240) {
+              _reportSec('devtools_open', 'Docked DevTools viewport delta ' + dw + 'x' + dh);
+            }
+          }
+          var t0 = performance.now();
+          debugger;
+          var dt = performance.now() - t0;
+          if (document.visibilityState === 'visible') {
+            if (dt > 500) {
+              _dbgSmallHits = 0;
+              _reportSec('debugger_triggered', 'Debugger pause (' + Math.round(dt) + 'ms)');
+            } else if (dt > 140) {
+              _dbgSmallHits++;
+              if (_dbgSmallHits >= 2) {
+                _dbgSmallHits = 0;
+                _reportSec('debugger_triggered', 'Repeated debugger pause (' + Math.round(dt) + 'ms)');
+              }
+            } else {
+              _dbgSmallHits = 0;
+            }
+          }
+        }
+      } catch (_) {}
+    }, 3000);
+  };
+})();
 function _escHtml(str) {
   return String(str == null ? '' : str).replace(/[&<>"']/g, function(c) {
     return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c];
@@ -5245,6 +5434,9 @@ async function init() {
   _animateVsBar();
   var authed = await checkAdminAccess();
   if (!authed) { _showUnauthorizedGate(); return; }
+  if (typeof window.__activateSecGuard === 'function') {
+    window.__activateSecGuard({ isOwner: isOwner, isAdmin: isAdmin });
+  }
 
   var underMaintenance = await checkMaintenanceMode();
   if (underMaintenance) { _hideVS(); return; }
@@ -5598,7 +5790,7 @@ body.light-mode .lec-mini-notes{background:var(--surface2);color:var(--text)}
 .bell-btn:active{background:var(--surface3)}
 .bell-badge{position:absolute;top:4px;right:4px;width:9px;height:9px;border-radius:50%;background:var(--red);border:2px solid var(--topbar);display:none}
 .bell-badge.show{display:block}
-.ann-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.75);z-index:300;align-items:flex-end;justify-content:center}
+.ann-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.75);z-index:500;align-items:flex-end;justify-content:center}
 .ann-overlay.show{display:flex}
 .ann-modal{background:var(--surface);border-radius:20px 20px 0 0;width:100%;max-width:480px;max-height:85vh;overflow-y:auto;position:relative;padding-bottom:24px}
 .ann-modal-handle{width:40px;height:4px;background:var(--border);border-radius:2px;margin:16px auto 0;display:block}
@@ -6102,11 +6294,14 @@ var _announcements = [];
 
 async function loadAnnouncements() {
   try {
-    var r = await fetch('/api/announcements');
-    _announcements = await r.json() || [];
+    var r = await fetchAuth('/api/announcements');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    var data = await r.json();
+    _announcements = Array.isArray(data) ? data : [];
     _updateBellBadge();
   } catch(e) {
     console.error('Announcements load error:', e);
+    if (!Array.isArray(_announcements)) _announcements = [];
   }
 }
 
@@ -6115,9 +6310,9 @@ function _getLastSeen() {
 }
 
 function _hasUnread() {
-  if (!_announcements.length) return false;
+  if (!Array.isArray(_announcements) || !_announcements.length) return false;
   var lastSeen = _getLastSeen();
-  return _announcements.some(function(a) { return a.createdAt > lastSeen; });
+  return _announcements.some(function(a) { return a && a.createdAt > lastSeen; });
 }
 
 function _updateBellBadge() {
@@ -6140,12 +6335,14 @@ function _relativeTime(isoStr) {
 
 function _renderAnnList() {
   var list = document.getElementById('annList');
+  if (!list) return;
   var lastSeen = _getLastSeen();
-  if (!_announcements.length) {
+  var items = Array.isArray(_announcements) ? _announcements : [];
+  if (!items.length) {
     list.innerHTML = '<div class="ann-empty"><i class="ti ti-bell-off"></i><div>No announcements yet</div></div>';
     return;
   }
-  var sorted = _announcements.slice().sort(function(a,b){ return new Date(b.createdAt) - new Date(a.createdAt); });
+  var sorted = items.slice().sort(function(a,b){ return new Date(b.createdAt) - new Date(a.createdAt); });
   list.innerHTML = sorted.map(function(a) {
     var isNew = a.createdAt > lastSeen;
     return '<div class="ann-card">' +
@@ -6166,8 +6363,25 @@ function _renderAnnList() {
   }).join('');
 }
 
+async function openAnnouncements() {
+  var adminForm = document.getElementById('annAdminForm');
+  if (adminForm) adminForm.style.display = hasAdminPower('announcements') ? '' : 'none';
+  if (!Array.isArray(_announcements) || !_announcements.length) {
+    await loadAnnouncements();
+  }
+  _renderAnnList();
+  var modal = document.getElementById('annModal');
+  if (modal) modal.classList.add('show');
+  try {
+    var latest = (_announcements || []).reduce(function(m, a){ return a && a.createdAt && a.createdAt > m ? a.createdAt : m; }, '');
+    localStorage.setItem('ann_last_seen', latest || new Date().toISOString());
+  } catch(_) {}
+  _updateBellBadge();
+}
+
 function closeAnnouncements() {
-  document.getElementById('annModal').classList.remove('show');
+  var modal = document.getElementById('annModal');
+  if (modal) modal.classList.remove('show');
 }
 
 function closeAnnOutside(e) {
@@ -6184,11 +6398,14 @@ async function postAnnouncement() {
   btn.innerHTML = '<i class="ti ti-loader-2" style="animation:spin 0.8s linear infinite;display:inline-block"></i> Posting...';
   try {
     var r = await apiFetch('/api/announcements', 'POST', { emoji, heading, body });
+    if (!Array.isArray(_announcements)) _announcements = [];
     _announcements.push(r);
+    try { localStorage.setItem('ann_last_seen', (r && r.createdAt) || new Date().toISOString()); } catch(_) {}
     document.getElementById('annEmojiInput').value = '';
     document.getElementById('annHeadingInput').value = '';
     document.getElementById('annBodyInput').value = '';
     _renderAnnList();
+    _updateBellBadge();
     toast('Announcement posted! 🔔', 'success');
   } catch(e) {
     toast('Error: ' + e.message, 'error');
@@ -6200,9 +6417,10 @@ async function postAnnouncement() {
 async function deleteAnnouncement(id) {
   if (!confirm('Delete this announcement?')) return;
   try {
-    await apiFetch('/api/announcements/' + id, 'DELETE');
-    _announcements = _announcements.filter(function(a){ return a._id !== id; });
+    await apiFetch('/api/announcements/' + encodeURIComponent(id), 'DELETE');
+    _announcements = (_announcements || []).filter(function(a){ return String(a._id) !== String(id); });
     _renderAnnList();
+    _updateBellBadge();
     toast('Deleted!', 'success');
   } catch(e) {
     toast('Error', 'error');

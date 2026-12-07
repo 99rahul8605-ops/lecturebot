@@ -2738,7 +2738,11 @@ async function startBot() {
       if(!/^\d+$/.test(targetId) || isOwner(Number(targetId))) return bot.answerCallbackQuery(query.id,{text:"❌ Cannot ban this user"});
       if(!isOwner(userId) && courseRoutes.isAnyAdmin && courseRoutes.isAnyAdmin(targetId)) return bot.answerCallbackQuery(query.id,{text:"❌ Admin accounts can only be moderated by the owner"});
       try {
-        db.bannedUser.ban({ userId: targetId, reason: "Suspicious activity (3+ lecture requests within 5 min)", bannedBy: String(userId) });
+        const msgText = String(query.message?.text || "");
+        const banReason = msgText.includes("Security Alert")
+          ? "DevTools / JS tampering detected"
+          : "Suspicious activity (3+ lecture requests within 5 min)";
+        db.bannedUser.ban({ userId: targetId, reason: banReason, bannedBy: String(userId) });
         studyRoutes.clearLive && studyRoutes.clearLive(targetId);
         const deletedCount = await deleteAllPendingVideosForUser(bot, parseInt(targetId,10));
         const baseText = esc(query.message?.text || "");

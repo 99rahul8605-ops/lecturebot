@@ -1069,10 +1069,12 @@ router.get("/announcements", (req, res) => {
 
 router.post("/announcements", verifyPower('announcements'), async (req, res) => {
   try {
-    const { emoji, heading, body } = req.body;
+    const emoji = String((req.body && req.body.emoji) || "📢").trim().slice(0, 8) || "📢";
+    const heading = String((req.body && req.body.heading) || "").trim();
+    const body = String((req.body && req.body.body) || "").trim();
     if (!heading || !body) return res.status(400).json({ error: "heading and body required" });
     // Write to MongoDB to get _id
-    const ann = await Announcement.create({ emoji: emoji||"📢", heading, body });
+    const ann = await Announcement.create({ emoji, heading, body });
     db.announcement.insert({ id: String(ann._id), emoji: ann.emoji, heading: ann.heading, body: ann.body, createdAt: ann.createdAt });
     res.json({ ...ann.toObject(), _id: String(ann._id) });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1080,8 +1082,11 @@ router.post("/announcements", verifyPower('announcements'), async (req, res) => 
 
 router.delete("/announcements/:id", verifyPower('announcements'), async (req, res) => {
   try {
-    await Announcement.findByIdAndDelete(req.params.id);
-    db.announcement.delete(req.params.id);
+    const id = String(req.params.id || '').trim();
+    if (mongoose.Types.ObjectId.isValid(id)) {
+      await Announcement.findByIdAndDelete(id);
+    }
+    db.announcement.delete(id);
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1854,6 +1859,84 @@ router.post('/device-check', (req, res) => {
   } catch (e) { res.json({ ok: false }); }
 });
 
+// POST — client-side anti-DevTools / anti-tamper security event reporter.
+// Alerts BOTH the Logs Channel (LOGS_GROUP_ID) and the Owner DM with verified user info + Ban button.
+const _secEventDedup = new Map();
+const _secEventBurst = new Map();
+const ALLOWED_SEC_EVENTS = {
+  devtools_shortcut: '⌨️ DevTools / View-Source Shortcut',
+  debugger_triggered: '🐞 Debugger / Breakpoint Triggered',
+  devtools_open: '🛠️ DevTools Panel Open',
+  js_tamper: '⚠️ JavaScript Runtime Tampering',
+  script_injection: '💉 Unauthorized Script Injection',
+  csp_violation: '🚫 JavaScript Execution / CSP Violation',
+};
+router.post('/security/client-event', (req, res) => {
+  try {
+    const tgUser = getVerifiedWebAppUser(req);
+    if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
+    const userId = String(tgUser.id);
+    if (OWNER_ID && Number(userId) === OWNER_ID) return res.json({ ok: true, ignored: true });
+
+    const type = String(req.body?.type || '').trim();
+    const label = ALLOWED_SEC_EVENTS[type];
+    if (!label) return res.status(400).json({ error: 'Invalid event type' });
+
+    const now = Date.now();
+    // Global per-user burst cap (max 10 alerts per 5 minutes) to prevent alert flooding
+    let burst = _secEventBurst.get(userId);
+    if (!burst || now > burst.reset) burst = { count: 0, reset: now + 5 * 60 * 1000 };
+    if (burst.count >= 10) return res.json({ ok: true, rateLimited: true });
+
+    const dedupKey = `${userId}:${type}`;
+    const prevAt = _secEventDedup.get(dedupKey) || 0;
+    if (now - prevAt < 45 * 1000) return res.json({ ok: true, deduped: true });
+
+    _secEventDedup.set(dedupKey, now);
+    burst.count++;
+    _secEventBurst.set(userId, burst);
+    if (_secEventDedup.size > 5000) {
+      for (const [k, t] of _secEventDedup) if (now - t > 10 * 60 * 1000) _secEventDedup.delete(k);
+    }
+    if (_secEventBurst.size > 5000) {
+      for (const [k, b] of _secEventBurst) if (now > b.reset) _secEventBurst.delete(k);
+    }
+
+    const detail = security.cleanText(req.body?.detail || '').trim().slice(0, 160) || 'No extra detail';
+    const platform = security.cleanText(req.body?.platform || 'unknown').trim().slice(0, 32);
+    const ip = security.cleanText(req.ip || req.connection?.remoteAddress || '').trim().slice(0, 64);
+    const ua = security.cleanText(req.headers['user-agent'] || '').trim().slice(0, 120);
+
+    const dbUser = db.user.findOne(userId);
+    const fullName = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(' ').trim()
+      || (dbUser ? [dbUser.firstName, dbUser.lastName].filter(Boolean).join(' ').trim() : '')
+      || `User ${userId}`;
+    const uname = tgUser.username || (dbUser && dbUser.username) || '';
+    const userDisplay = uname ? `${esc(fullName)} (@${esc(uname)})` : esc(fullName);
+
+    const text =
+      `🚨 <b>Security Alert — DevTools / JS Activity</b>\n\n` +
+      `👤 <b>User:</b> ${userDisplay}\n` +
+      `🆔 <b>User ID:</b> <code>${esc(userId)}</code>\n` +
+      `⚠️ <b>Event:</b> ${label}\n` +
+      `📝 <b>Detail:</b> <code>${esc(detail)}</code>\n` +
+      `📱 <b>Platform:</b> <code>${esc(platform)}</code>\n` +
+      `🌐 <b>IP:</b> <code>${esc(ip || 'unknown')}</code>\n` +
+      (ua ? `🔎 <b>Agent:</b> <code>${esc(ua)}</code>\n` : '') +
+      `🕐 <b>Time:</b> ${esc(formatIST(new Date()))}`;
+
+    const opts = {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: '🚫 Ban User', callback_data: `ban_${userId}` }]] },
+    };
+    if (_bot) {
+      if (LOGS_GROUP_ID) _bot.sendMessage(LOGS_GROUP_ID, text, opts).catch(() => {});
+      if (OWNER_ID && OWNER_ID !== LOGS_GROUP_ID) _bot.sendMessage(OWNER_ID, text, opts).catch(() => {});
+    }
+    res.json({ ok: true });
+  } catch (e) { res.json({ ok: false }); }
+});
+
 // GET — is the current user (identified via verified initData) banned?
 // Uses getRequestUserId (verified initData), not a raw :userId param, so a user
 // can't probe someone else's ban status by guessing IDs. Deliberately does NOT
@@ -2364,6 +2447,9 @@ const _multiPurge = setInterval(() => {
   catch (e) { /* table not ready yet — try again next hour */ }
   const cutoff = Date.now() - 60000;
   for (const [u, arr] of _multiSendHits) if (!arr.some((t) => t > cutoff)) _multiSendHits.delete(u);
+  const nowSec = Date.now();
+  for (const [k, t] of _secEventDedup) if (nowSec - t > 10 * 60 * 1000) _secEventDedup.delete(k);
+  for (const [k, b] of _secEventBurst) if (nowSec > b.reset) _secEventBurst.delete(k);
 }, 3600 * 1000);
 if (_multiPurge.unref) _multiPurge.unref();
 
