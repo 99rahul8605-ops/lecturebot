@@ -1158,10 +1158,37 @@ app.get("/health", (req, res) => {
   if (!security.isInternal(req)) return res.status(200).json({ status: "ok" });
   return res.json({ status: "ok", uptime: process.uptime(), mongo: mongoose.connection.readyState === 1 ? "connected" : "disconnected", sqlite: "active" });
 });
-app.get("/api/config", (req, res) => {
-  const fj = (process.env.FORCE_JOIN_CHANNELS||"").split(",").map(s=>s.trim()).filter(Boolean);
+function getClientConfig() {
+  const fj = (process.env.FORCE_JOIN_CHANNELS || "").split(",").map((s) => s.trim()).filter(Boolean);
   const adsFreePlans = getAdsFreePlans();
-  res.json({ maxActiveVideos: MAX_ACTIVE_VIDEOS, dailyVideoLimit: DAILY_VIDEO_LIMIT, botUsername: BOT_USERNAME||"", forceJoinRequired: fj.length>0, upiId: UPI_ID||"", upiName: UPI_NAME||"", contactLink: CONTACT_LINK||`https://t.me/${BOT_USERNAME}`, paymentProvider: PAYMENT_PROVIDER, razorpayKeyId: RAZORPAY_KEY_ID||"", monetagZoneId: MONETAG_ZONE_ID, adProvider: AD_PROVIDER, adsPaused: ADS_PAUSED, adsgramBlockId: ADSGRAM_BLOCK_ID, adsFreeWeeklyPrice: adsFreePlans.ADSFREEWEEKLY.price, adsFreeMonthlyPrice: adsFreePlans.ADSFREEPLAN.price });
+  const cfg = {
+    maxActiveVideos: MAX_ACTIVE_VIDEOS,
+    dailyVideoLimit: DAILY_VIDEO_LIMIT,
+    botUsername: BOT_USERNAME || "",
+    forceJoinRequired: fj.length > 0,
+    contactLink: CONTACT_LINK || (BOT_USERNAME ? `https://t.me/${BOT_USERNAME}` : ""),
+    paymentProvider: PAYMENT_PROVIDER,
+    adsPaused: ADS_PAUSED,
+    adProvider: AD_PROVIDER,
+    adsFreeWeeklyPrice: adsFreePlans.ADSFREEWEEKLY.price,
+    adsFreeMonthlyPrice: adsFreePlans.ADSFREEPLAN.price,
+  };
+  if (PAYMENT_PROVIDER === "bharatpe") {
+    cfg.upiId = UPI_ID || "";
+    cfg.upiName = UPI_NAME || "";
+  } else if (PAYMENT_PROVIDER === "razorpay") {
+    cfg.razorpayKeyId = RAZORPAY_KEY_ID || "";
+  }
+  if (!ADS_PAUSED) {
+    if (AD_PROVIDER === "monetag") cfg.monetagZoneId = MONETAG_ZONE_ID;
+    if (AD_PROVIDER === "adsgram") cfg.adsgramBlockId = ADSGRAM_BLOCK_ID;
+  }
+  return cfg;
+}
+
+app.get("/api/config", (req, res) => {
+  if (!security.getTgUser(req)) return res.status(401).json({ error: "Unauthorized" });
+  res.json(getClientConfig());
 });
 
 // Whether this user currently has an active Ads-Free subscription, and when it
@@ -1890,16 +1917,40 @@ app.get("/mn-sdk.js", async (req, res) => {
 });
 
 app.use(security.expressErrorHandler);
+const _indexHtmlPath = path.join(__dirname, "public", "index.html");
+let _cachedIndexTpl = null;
+function sendServerRenderedIndex(req, res) {
+  try {
+    const stat = fs.statSync(_indexHtmlPath);
+    if (!_cachedIndexTpl || _cachedIndexTpl.mtimeMs !== stat.mtimeMs) {
+      _cachedIndexTpl = { mtimeMs: stat.mtimeMs, html: fs.readFileSync(_indexHtmlPath, "utf8") };
+    }
+    const safeCfgJson = JSON.stringify(getClientConfig())
+      .replace(/</g, "\\u003c")
+      .replace(/>/g, "\\u003e")
+      .replace(/&/g, "\\u0026")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029");
+    const bootstrapTag = `<script>window.__APP_CONFIG__=${safeCfgJson};</script>`;
+    const rendered = _cachedIndexTpl.html.includes("<!-- __APP_CONFIG__ -->")
+      ? _cachedIndexTpl.html.replace("<!-- __APP_CONFIG__ -->", bootstrapTag)
+      : _cachedIndexTpl.html.replace("</head>", `${bootstrapTag}\n</head>`);
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.type("html").send(rendered);
+  } catch (err) {
+    console.error("Failed to render index.html:", err.message);
+    res.status(500).send("Server error");
+  }
+}
+
 const noCacheStatic = (res, filePath) => {
   if (/\.(html|js|css)$/i.test(filePath)) {
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   }
 };
-app.use(express.static(path.join(__dirname, "public"), { setHeaders: noCacheStatic }));
-app.get("*", (req, res) => {
-  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-  res.sendFile(path.join(__dirname, "public", "index.html"));
-});
+app.get(["/", "/index.html"], sendServerRenderedIndex);
+app.use(express.static(path.join(__dirname, "public"), { index: false, setHeaders: noCacheStatic }));
+app.get("*", sendServerRenderedIndex);
 
 function _extractStartCodeFromField(v) {
   const s = String(v == null ? "" : v).trim();

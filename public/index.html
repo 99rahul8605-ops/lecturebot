@@ -6,7 +6,8 @@
 <title>EduBot</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-<!-- The selected ad SDK (AdsGram or Monetag) loads dynamically after /api/config. -->
+<!-- The selected ad SDK (AdsGram or Monetag) loads dynamically from server-side config. -->
+<!-- __APP_CONFIG__ -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@2.44.0/tabler-icons.min.css">
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
@@ -2526,34 +2527,31 @@ function applyModerationUI() {
 }
 async function checkAdminAccess() {
   try {
-    var config = await (await fetch('/api/config')).json();
+    var config = window.__APP_CONFIG__ || {};
     if (config.botUsername) window._botUsername = config.botUsername;
     window._maxActiveVideos = config.maxActiveVideos || 3;      // lecture videos allowed in the chat at once
     window._dailyVideoLimit = config.dailyVideoLimit || 10;
-    // NOTE: window._isOwnerUser only relaxes a client-side UI hint (the "max N lectures" label in the
-    // multi-select popup). The real limit is always re-checked by the server in POST /api/lectures/send,
-    // so this flag being wrong can only make the UI hint wrong, never grant extra access.
-    apiFetch('/api/admin/me', 'GET').then(function (r) { window._isOwnerUser = !!(r && r.isOwner); }).catch(function () { window._isOwnerUser = false; });
     if (config.upiId) window._upiId = config.upiId;
     if (config.upiName) window._upiName = config.upiName;
     if (config.contactLink) window._contactLink = config.contactLink;
-    window._paymentProvider = config.paymentProvider || 'bharatpe';
+    window._paymentProvider = config.paymentProvider || 'none';
     window._razorpayKeyId = config.razorpayKeyId || '';
     window._adsFreeWeeklyPrice = config.adsFreeWeeklyPrice || 20;
     window._adsFreeMonthlyPrice = config.adsFreeMonthlyPrice || 60;
     _fjRequired = !!config.forceJoinRequired;
-    window._monetagZoneConfig = config.monetagZoneId || '11502469';
+    window._monetagZoneConfig = config.monetagZoneId || '';
     _adsPaused = config.adsPaused !== false;
     _adProvider = _adsPaused ? 'none' : (config.adProvider || 'none');
     applyModerationUI();
     var accessHint = document.querySelector('#page-access .topbar [style*="font-size:10px"]');
     if (accessHint && _adsPaused) accessHint.textContent = 'Free learning — ads paused';
-    _adsgramBlockId = config.adsgramBlockId || '57682';
+    _adsgramBlockId = config.adsgramBlockId || '';
 
     // Role state comes from a signed Telegram initData check on the server.
     // Never trust a client-side UID comparison for delegated admins.
     var roleRes = await fetch('/api/admin/me', { headers: { 'x-tg-init-data': tg ? tg.initData : '' } });
     var role = await roleRes.json();
+    window._isOwnerUser = !!role.isOwner;
     isOwner = !!role.isOwner;
     isAdmin = !!role.isAdmin;
     adminPermissions = Array.isArray(role.permissions) ? role.permissions : [];
