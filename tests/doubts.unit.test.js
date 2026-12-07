@@ -59,6 +59,8 @@ describe("Doubt Community — Media Security & Signing", () => {
     assert.equal(verifyMediaToken(tok + "x", "1001"), null);
 
     const qs = new URLSearchParams(signMediaQuery("AgACAgUAAxkBAAI", 600));
+    const qs2 = new URLSearchParams(signMediaQuery("AgACAgUAAxkBAAI", 600));
+    assert.equal(qs.toString(), qs2.toString(), "signMediaQuery should be stable within window");
     assert.equal(verifyMediaQuery("AgACAgUAAxkBAAI", qs.get("exp"), qs.get("sig")), true);
     assert.equal(verifyMediaQuery("OTHER_FILE_ID", qs.get("exp"), qs.get("sig")), false);
   });

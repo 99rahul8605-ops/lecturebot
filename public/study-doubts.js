@@ -24,7 +24,9 @@
     composerImage: null, // { mediaToken, previewUrl }
     replyTo: null,       // { id, authorName, text }
     uploading: false,
-    detailSig: '',
+    feedSig: '',
+    postSig: '',
+    commentsSig: '',
   };
 
   function body() { return $('stBody'); }
@@ -256,10 +258,21 @@
     }).join('');
   }
 
+  function feedSignature(items, hasMore, suspendedUntil, openReportCount) {
+    var listSig = (items || []).map(function (d) {
+      var pollSig = Array.isArray(d.pollOptions) ? d.pollOptions.map(function (o) { return o.voteCount + (o.voted ? 'v' : ''); }).join(',') : '';
+      return [d.id, d.solved ? 1 : 0, d.likeCount, d.liked ? 1 : 0, d.commentCount, d.following ? 1 : 0, pollSig].join(':');
+    }).join('|');
+    return listSig + '#' + (hasMore ? 1 : 0) + '#' + (suspendedUntil || '') + '#' + Number(openReportCount || 0);
+  }
+
   async function loadFeed(append, quiet) {
     var feed = $('dbFeed');
     if (!feed) return;
-    if (!append && !quiet) feed.innerHTML = '<div class="st-db-empty">Loading community feed</div>';
+    if (!append && !quiet) {
+      state.feedSig = '';
+      feed.innerHTML = '<div class="st-db-empty">Loading community feed</div>';
+    }
     try {
       var qs = '?filter=' + encodeURIComponent(state.filter);
       if (state.q) qs += '&q=' + encodeURIComponent(state.q);
@@ -269,6 +282,10 @@
       var d = await S.api('/doubts' + qs);
       if (!$('dbFeed') || S.tab !== 'doubts') return;
       if (state.filter === 'reports' || state.filter === 'rankings') return;
+      var nextItems = append ? state.items.concat(d.items || []) : (d.items || []);
+      var nextSig = feedSignature(nextItems, !!d.hasMore, d.suspendedUntil || null, d.openReportCount);
+      if (quiet && nextSig === state.feedSig) return;
+      state.feedSig = nextSig;
       state.isModerator = !!d.isModerator;
       state.openReportCount = Number(d.openReportCount || 0);
       state.suspendedUntil = d.suspendedUntil || null;
@@ -276,7 +293,7 @@
       state.imageUploadsEnabled = d.imageUploadsEnabled !== false;
       state.myQuota = d.myQuota || null;
       state.hasMore = !!d.hasMore;
-      state.items = append ? state.items.concat(d.items || []) : (d.items || []);
+      state.items = nextItems;
       renderFilterChips();
       renderFeed();
     } catch (e) {
@@ -372,7 +389,6 @@
         state.activeDoubt.pollOptions = res.pollOptions || [];
         state.activeDoubt.totalVotes = Number(res.totalVotes || 0);
         state.activeDoubt.myVote = res.myVote;
-        state.detailSig = detailSignature(state.activeDoubt, state.comments);
         paintDetailBody();
       } else {
         renderFeed();
@@ -394,7 +410,6 @@
       if (state.activeDoubt && state.activeDoubt.id === id) {
         state.activeDoubt.liked = !!res.liked;
         state.activeDoubt.likeCount = Number(res.likeCount || 0);
-        state.detailSig = detailSignature(state.activeDoubt, state.comments);
         paintDetailBody();
       } else {
         renderFeed();
@@ -433,7 +448,6 @@
         el.disabled = false;
       }
       if (S.tab === 'doubt' && state.activeDoubt) {
-        state.detailSig = detailSignature(state.activeDoubt, state.comments);
         paintDetailBody();
       } else if (S.tab === 'doubts') {
         if (state.filter === 'rankings') loadRankings();
@@ -718,13 +732,22 @@
   };
 
   // ═════════════════════════ DETAIL + LIVE COMMENTS & REPLIES ═════════════════════════
-  function detailSignature(doubt, comments) {
-    var pollSig = doubt && Array.isArray(doubt.pollOptions)
+  function postSignature(doubt) {
+    if (!doubt) return '';
+    var pollSig = Array.isArray(doubt.pollOptions)
       ? doubt.pollOptions.map(function (o) { return o.voteCount + (o.voted ? 'v' : ''); }).join(',')
       : '';
-    var dSig = doubt ? [doubt.id, doubt.postType || 'doubt', doubt.solved ? 1 : 0, doubt.likeCount, doubt.liked ? 1 : 0, doubt.following ? 1 : 0, doubt.acceptedCommentId || '', pollSig].join(':') : '';
-    var cSig = (comments || []).map(function (c) { return c.id + (c.isSolution ? '*1' : '*0') + (c.following ? 'f1' : 'f0'); }).join(',');
-    return dSig + '|' + cSig;
+    return [doubt.id, doubt.postType || 'doubt', doubt.solved ? 1 : 0, doubt.likeCount, doubt.liked ? 1 : 0, doubt.following ? 1 : 0, doubt.acceptedCommentId || '', pollSig].join(':');
+  }
+
+  function commentItemSig(c, isDoubt, isMyDoubt) {
+    return [c.id, c.isSolution ? 1 : 0, c.following ? 1 : 0, isDoubt && isMyDoubt && !c.mine ? 1 : 0].join(':');
+  }
+
+  function commentsListSignature(doubt, comments) {
+    var isDoubt = !doubt || (doubt.postType || 'doubt') === 'doubt';
+    var isMyDoubt = !!(doubt && doubt.mine);
+    return (comments || []).map(function (c) { return commentItemSig(c, isDoubt, isMyDoubt); }).join(',');
   }
 
   DB.doubt = async function (arg) {
@@ -733,13 +756,13 @@
     state.composerImage = null;
     state.replyTo = null;
     state.uploading = false;
-    state.detailSig = '';
+    state.postSig = '';
+    state.commentsSig = '';
     body().innerHTML = '<div class="st-db-empty">Loading post</div>';
     try {
       var d = await S.api('/doubts/' + encodeURIComponent(id));
       state.activeDoubt = d.doubt;
       state.comments = d.comments || [];
-      state.detailSig = detailSignature(state.activeDoubt, state.comments);
       mountDetailShell();
       paintDetailBody();
 
@@ -752,11 +775,11 @@
         S.api('/doubts/' + encodeURIComponent(id))
           .then(function (fresh) {
             if (S.tab !== 'doubt' || !fresh || !fresh.doubt) return;
-            var nextSig = detailSignature(fresh.doubt, fresh.comments || []);
-            if (nextSig !== state.detailSig) {
+            var nextPostSig = postSignature(fresh.doubt);
+            var nextCSig = commentsListSignature(fresh.doubt, fresh.comments || []);
+            if (nextPostSig !== state.postSig || nextCSig !== state.commentsSig) {
               state.activeDoubt = fresh.doubt;
               state.comments = fresh.comments || [];
-              state.detailSig = nextSig;
               paintDetailBody();
             }
           })
@@ -825,98 +848,142 @@
     }
   }
 
+  function renderCommentHtml(d, c) {
+    var isDoubt = (d.postType || 'doubt') === 'doubt';
+    var cCanDel = c.mine || state.isModerator;
+    var canAccept = isDoubt && d.mine && !c.mine;
+    var replySnippet = (c.text || (c.imageUrl ? 'Photo attachment' : '')).slice(0, 100);
+    var csig = commentItemSig(c, isDoubt, !!d.mine);
+    return (
+      '<div class="st-db-comment' + (c.isSolution ? ' is-solution' : '') + '" id="dbc_' + esc(c.id) + '" data-csig="' + esc(csig) + '">' +
+        (c.isSolution
+          ? '<div class="st-db-sol-banner"><i class="ti ti-award"></i><span>Accepted solution · +10 pts</span></div>'
+          : '') +
+        '<div class="st-db-card-top">' +
+          '<button type="button" class="st-db-user-tap" data-act="dbProfile" data-h="' + esc(c.authorHandle) + '">' +
+            av(c.authorName, c.authorAvatarUrl) +
+            '<span class="st-db-meta">' +
+              '<span class="st-db-author">' + esc(c.authorName) + (c.mine ? ' (you)' : '') + '</span>' +
+              '<span class="st-db-submeta">' + esc(fmtRel(c.createdAt)) + '</span>' +
+            '</span>' +
+          '</button>' +
+          (canAccept
+            ? '<button class="st-db-acc-btn' + (c.isSolution ? ' on' : '') + '" data-act="dbAcceptAns" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '">' +
+                '<i class="ti ' + (c.isSolution ? 'ti-circle-check' : 'ti-check') + '"></i>' +
+                (c.isSolution ? 'Accepted' : 'Accept') +
+              '</button>'
+            : '') +
+          '<button class="st-db-icon-btn" data-act="dbReplyTo" data-cid="' + esc(c.id) + '" data-name="' + esc(c.authorName) + '" data-txt="' + esc(replySnippet) + '" aria-label="Reply to comment" title="Reply"><i class="ti ti-corner-up-left"></i></button>' +
+          (c.imageUrl ? '<button class="st-db-icon-btn" data-act="dbSendDm" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Download image to DM" title="Send photo to DM"><i class="ti ti-download"></i></button>' : '') +
+          (!c.mine ? '<button class="st-db-icon-btn" data-act="dbReportOpen" data-type="comment" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Report comment"><i class="ti ti-flag"></i></button>' : '') +
+          (cCanDel ? '<button class="st-db-icon-btn danger" data-act="dbDelComment" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Delete comment"><i class="ti ti-trash"></i></button>' : '') +
+        '</div>' +
+        (c.replyTo && c.replyTo.commentId
+          ? '<button type="button" class="st-db-cquote" data-act="dbJumpC" data-cid="' + esc(c.replyTo.commentId) + '">' +
+              '<b>' + esc(c.replyTo.authorName) + '</b>' +
+              '<span>' + esc(c.replyTo.text || 'Photo attachment') + '</span>' +
+            '</button>'
+          : '') +
+        (c.text ? '<p class="st-db-comment-text">' + esc(c.text) + '</p>' : '') +
+        (c.imageUrl ? '<div class="st-db-fullimg is-comment" data-act="dbZoom" data-src="' + esc(c.imageUrl) + '"><img src="' + esc(c.imageUrl) + '" alt="Comment photo" loading="lazy"></div>' : '') +
+      '</div>'
+    );
+  }
+
+  function syncCommentsDom(d) {
+    var listEl = $('dbCommentsList');
+    if (!listEl) return;
+    var isDoubt = (d.postType || 'doubt') === 'doubt';
+
+    if (!state.comments.length) {
+      listEl.innerHTML = '<div class="st-db-empty">No comments yet. Start the discussion below</div>';
+      return;
+    }
+
+    // Remove empty placeholder if present
+    var emptyNode = listEl.querySelector('.st-db-empty');
+    if (emptyNode) emptyNode.remove();
+
+    // Remove comments that were deleted remotely/locally
+    var validIds = {};
+    for (var i = 0; i < state.comments.length; i++) validIds['dbc_' + state.comments[i].id] = true;
+    var existingNodes = listEl.children;
+    for (var j = existingNodes.length - 1; j >= 0; j--) {
+      if (!validIds[existingNodes[j].id]) existingNodes[j].remove();
+    }
+
+    // Patch changed comments or append new ones without touching untouched cards/images
+    for (var k = 0; k < state.comments.length; k++) {
+      var c = state.comments[k];
+      var node = $('dbc_' + c.id);
+      var wantedSig = commentItemSig(c, isDoubt, !!d.mine);
+      if (!node) {
+        listEl.insertAdjacentHTML('beforeend', renderCommentHtml(d, c));
+      } else if (node.getAttribute('data-csig') !== wantedSig) {
+        node.outerHTML = renderCommentHtml(d, c);
+      }
+    }
+  }
+
   function paintDetailBody() {
     var d = state.activeDoubt;
     if (!d || !$('dbDetailHead')) return;
     var isDoubt = (d.postType || 'doubt') === 'doubt';
     var canDel = d.mine || state.isModerator;
 
-    $('dbDetailHead').innerHTML =
-      '<div class="st-db-dhead">' +
-        '<button class="st-back" data-act="dbBack" aria-label="Back"><i class="ti ti-chevron-left"></i></button>' +
-        '<div class="st-grow"><div class="st-db-submeta">' + esc(d.subject) + ' · ' + esc(fmtRel(d.createdAt)) + '</div></div>' +
-        '<span class="st-db-live-dot" title="Live updates active"><i></i>Live</span>' +
-        postBadge(d) +
-      '</div>';
+    var nextPostSig = postSignature(d);
+    if (nextPostSig !== state.postSig) {
+      state.postSig = nextPostSig;
+      $('dbDetailHead').innerHTML =
+        '<div class="st-db-dhead">' +
+          '<button class="st-back" data-act="dbBack" aria-label="Back"><i class="ti ti-chevron-left"></i></button>' +
+          '<div class="st-grow"><div class="st-db-submeta">' + esc(d.subject) + ' · ' + esc(fmtRel(d.createdAt)) + '</div></div>' +
+          '<span class="st-db-live-dot" title="Live updates active"><i></i>Live</span>' +
+          postBadge(d) +
+        '</div>';
 
-    $('dbDetailMain').innerHTML =
-      '<div class="st-db-detail-card">' +
-        '<div class="st-db-card-top">' +
-          '<button type="button" class="st-db-user-tap" data-act="dbProfile" data-h="' + esc(d.authorHandle) + '">' +
-            av(d.authorName, d.authorAvatarUrl) +
-            '<span class="st-db-meta"><span class="st-db-author">' + esc(d.authorName) + (d.mine ? ' (you)' : '') + '</span></span>' +
-          '</button>' +
-          followBtnHtml(d.authorHandle, d.following, d.mine) +
-        '</div>' +
-        '<h2 class="st-db-detail-title">' + esc(d.title) + '</h2>' +
-        (d.body ? '<p class="st-db-detail-body">' + esc(d.body) + '</p>' : '') +
-        renderPollBlock(d) +
-        (d.imageUrl ? '<div class="st-db-fullimg" data-act="dbZoom" data-src="' + esc(d.imageUrl) + '"><img src="' + esc(d.imageUrl) + '" alt="Post photo"></div>' : '') +
-        '<div class="st-db-actions">' +
-          '<button class="st-db-act ' + (d.liked ? 'liked' : '') + '" data-act="dbLike" data-id="' + esc(d.id) + '">' +
-            '<i class="ti ' + (d.liked ? 'ti-heart-filled' : 'ti-heart') + '"></i>' +
-            '<span class="st-db-num">' + d.likeCount + '</span>' +
-          '</button>' +
-          (d.imageUrl
-            ? '<button class="st-db-act" data-act="dbSendDm" data-did="' + esc(d.id) + '">' +
-                '<i class="ti ti-download"></i><span>Download</span>' +
-              '</button>'
-            : '') +
-          (isDoubt && d.mine
-            ? '<button class="st-db-solve-btn ' + (d.solved ? 'is-solved' : '') + '" data-act="dbToggleSolve" data-id="' + esc(d.id) + '">' +
-                '<i class="ti ' + (d.solved ? 'ti-rotate-2' : 'ti-check') + '"></i>' +
-                (d.solved ? 'Reopen doubt' : 'Mark solved') +
-              '</button>'
-            : '') +
-          '<span class="st-db-spacer"></span>' +
-          (!d.mine ? '<button class="st-db-icon-btn" data-act="dbReportOpen" data-type="doubt" data-did="' + esc(d.id) + '" aria-label="Report post"><i class="ti ti-flag"></i></button>' : '') +
-          (canDel ? '<button class="st-db-icon-btn danger" data-act="dbDelDoubt" data-id="' + esc(d.id) + '" aria-label="Delete post"><i class="ti ti-trash"></i></button>' : '') +
-        '</div>' +
-      '</div>';
+      $('dbDetailMain').innerHTML =
+        '<div class="st-db-detail-card">' +
+          '<div class="st-db-card-top">' +
+            '<button type="button" class="st-db-user-tap" data-act="dbProfile" data-h="' + esc(d.authorHandle) + '">' +
+              av(d.authorName, d.authorAvatarUrl) +
+              '<span class="st-db-meta"><span class="st-db-author">' + esc(d.authorName) + (d.mine ? ' (you)' : '') + '</span></span>' +
+            '</button>' +
+            followBtnHtml(d.authorHandle, d.following, d.mine) +
+          '</div>' +
+          '<h2 class="st-db-detail-title">' + esc(d.title) + '</h2>' +
+          (d.body ? '<p class="st-db-detail-body">' + esc(d.body) + '</p>' : '') +
+          renderPollBlock(d) +
+          (d.imageUrl ? '<div class="st-db-fullimg" data-act="dbZoom" data-src="' + esc(d.imageUrl) + '"><img src="' + esc(d.imageUrl) + '" alt="Post photo"></div>' : '') +
+          '<div class="st-db-actions">' +
+            '<button class="st-db-act ' + (d.liked ? 'liked' : '') + '" data-act="dbLike" data-id="' + esc(d.id) + '">' +
+              '<i class="ti ' + (d.liked ? 'ti-heart-filled' : 'ti-heart') + '"></i>' +
+              '<span class="st-db-num">' + d.likeCount + '</span>' +
+            '</button>' +
+            (d.imageUrl
+              ? '<button class="st-db-act" data-act="dbSendDm" data-did="' + esc(d.id) + '">' +
+                  '<i class="ti ti-download"></i><span>Download</span>' +
+                '</button>'
+              : '') +
+            (isDoubt && d.mine
+              ? '<button class="st-db-solve-btn ' + (d.solved ? 'is-solved' : '') + '" data-act="dbToggleSolve" data-id="' + esc(d.id) + '">' +
+                  '<i class="ti ' + (d.solved ? 'ti-rotate-2' : 'ti-check') + '"></i>' +
+                  (d.solved ? 'Reopen doubt' : 'Mark solved') +
+                '</button>'
+              : '') +
+            '<span class="st-db-spacer"></span>' +
+            (!d.mine ? '<button class="st-db-icon-btn" data-act="dbReportOpen" data-type="doubt" data-did="' + esc(d.id) + '" aria-label="Report post"><i class="ti ti-flag"></i></button>' : '') +
+            (canDel ? '<button class="st-db-icon-btn danger" data-act="dbDelDoubt" data-id="' + esc(d.id) + '" aria-label="Delete post"><i class="ti ti-trash"></i></button>' : '') +
+          '</div>' +
+        '</div>';
+    }
 
-    $('dbCommentsHead').innerHTML = (isDoubt ? 'Answers ' : 'Comments ') + '<span class="st-db-num">' + state.comments.length + '</span>';
-
-    $('dbCommentsList').innerHTML = state.comments.length
-      ? state.comments.map(function (c) {
-          var cCanDel = c.mine || state.isModerator;
-          var canAccept = isDoubt && d.mine && !c.mine;
-          var replySnippet = (c.text || (c.imageUrl ? 'Photo attachment' : '')).slice(0, 100);
-          return (
-            '<div class="st-db-comment' + (c.isSolution ? ' is-solution' : '') + '" id="dbc_' + esc(c.id) + '">' +
-              (c.isSolution
-                ? '<div class="st-db-sol-banner"><i class="ti ti-award"></i><span>Accepted solution · +10 pts</span></div>'
-                : '') +
-              '<div class="st-db-card-top">' +
-                '<button type="button" class="st-db-user-tap" data-act="dbProfile" data-h="' + esc(c.authorHandle) + '">' +
-                  av(c.authorName, c.authorAvatarUrl) +
-                  '<span class="st-db-meta">' +
-                    '<span class="st-db-author">' + esc(c.authorName) + (c.mine ? ' (you)' : '') + '</span>' +
-                    '<span class="st-db-submeta">' + esc(fmtRel(c.createdAt)) + '</span>' +
-                  '</span>' +
-                '</button>' +
-                (canAccept
-                  ? '<button class="st-db-acc-btn' + (c.isSolution ? ' on' : '') + '" data-act="dbAcceptAns" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '">' +
-                      '<i class="ti ' + (c.isSolution ? 'ti-circle-check' : 'ti-check') + '"></i>' +
-                      (c.isSolution ? 'Accepted' : 'Accept') +
-                    '</button>'
-                  : '') +
-                '<button class="st-db-icon-btn" data-act="dbReplyTo" data-cid="' + esc(c.id) + '" data-name="' + esc(c.authorName) + '" data-txt="' + esc(replySnippet) + '" aria-label="Reply to comment" title="Reply"><i class="ti ti-corner-up-left"></i></button>' +
-                (c.imageUrl ? '<button class="st-db-icon-btn" data-act="dbSendDm" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Download image to DM" title="Send photo to DM"><i class="ti ti-download"></i></button>' : '') +
-                (!c.mine ? '<button class="st-db-icon-btn" data-act="dbReportOpen" data-type="comment" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Report comment"><i class="ti ti-flag"></i></button>' : '') +
-                (cCanDel ? '<button class="st-db-icon-btn danger" data-act="dbDelComment" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Delete comment"><i class="ti ti-trash"></i></button>' : '') +
-              '</div>' +
-              (c.replyTo && c.replyTo.commentId
-                ? '<button type="button" class="st-db-cquote" data-act="dbJumpC" data-cid="' + esc(c.replyTo.commentId) + '">' +
-                    '<b>' + esc(c.replyTo.authorName) + '</b>' +
-                    '<span>' + esc(c.replyTo.text || 'Photo attachment') + '</span>' +
-                  '</button>'
-                : '') +
-              (c.text ? '<p class="st-db-comment-text">' + esc(c.text) + '</p>' : '') +
-              (c.imageUrl ? '<div class="st-db-fullimg is-comment" data-act="dbZoom" data-src="' + esc(c.imageUrl) + '"><img src="' + esc(c.imageUrl) + '" alt="Comment photo" loading="lazy"></div>' : '') +
-            '</div>'
-          );
-        }).join('')
-      : '<div class="st-db-empty">No comments yet. Start the discussion below</div>';
+    var nextCSig = commentsListSignature(d, state.comments);
+    if (nextCSig !== state.commentsSig) {
+      state.commentsSig = nextCSig;
+      $('dbCommentsHead').innerHTML = (isDoubt ? 'Answers ' : 'Comments ') + '<span class="st-db-num">' + state.comments.length + '</span>';
+      syncCommentsDom(d);
+    }
   }
 
   function renderReplyBars() {
@@ -992,7 +1059,6 @@
         if (!res.solved) {
           state.comments.forEach(function (c) { c.isSolution = false; });
         }
-        state.detailSig = detailSignature(state.activeDoubt, state.comments);
         paintDetailBody();
       }
       S.say(res.solved ? 'Marked as solved' : 'Reopened doubt', 'success');
@@ -1011,7 +1077,6 @@
         state.comments.forEach(function (c) {
           c.isSolution = !!res.acceptedCommentId && c.id === res.acceptedCommentId;
         });
-        state.detailSig = detailSignature(state.activeDoubt, state.comments);
         paintDetailBody();
       }
       if (res.acceptedCommentId) {
@@ -1059,7 +1124,6 @@
       state.replyTo = null;
       if (inp) inp.value = '';
       renderReplyBars();
-      state.detailSig = detailSignature(state.activeDoubt, state.comments);
       paintDetailBody();
     } catch (e) {
       S.say(S.err(e), 'error');
@@ -1082,7 +1146,6 @@
           }
           state.activeDoubt.commentCount = state.comments.length;
         }
-        state.detailSig = detailSignature(state.activeDoubt, state.comments);
         paintDetailBody();
       } catch (e) { S.say(S.err(e), 'error'); }
     });
