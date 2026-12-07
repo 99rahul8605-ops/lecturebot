@@ -23,6 +23,8 @@ const StudyProfile = getModel("StudyProfile", new Schema({
   name: { type: String, default: "" },            // Telegram first name (refreshed on every app open)
   dailyTargetMin: { type: Number, default: 240, min: 10, max: 1440 },
   anonymous: { type: Boolean, default: false },   // hide name in Global Room
+  doubtSuspendedUntil: { type: Date, default: null },
+  doubtSuspendReason: { type: String, default: "", maxlength: 200 },
   pomodoro: {
     focus: { type: Number, default: 25, min: 1, max: 180 },
     shortBreak: { type: Number, default: 5, min: 1, max: 60 },

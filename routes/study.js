@@ -18,6 +18,7 @@ const mongoose = require("mongoose");
 const {
   StudyProfile, StudySubject, StudyTask, StudySession, StudyGroup, StudyMessage,
 } = require("../models/Study");
+const doubtRoutes = require("./doubts");
 
 const router = express.Router();
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
@@ -40,6 +41,7 @@ let _bot = null;
 let _botUsername = process.env.BOT_USERNAME || "";
 function setBot(bot) {
   _bot = bot;
+  doubtRoutes.setBot(bot);
   if (!_botUsername && bot && typeof bot.getMe === "function") {
     bot.getMe().then((me) => { _botUsername = me.username || ""; }).catch(() => {});
   }
@@ -748,6 +750,8 @@ router.post("/groups/:id/pin", auth, wrap(async (req, res) => {
   res.json({ ok: true, pinned: { messageId: String(m._id), text: security.open(m.text).slice(0, 200) } });
 }));
 
+router.use("/doubts", doubtRoutes);
+
 // Called on shutdown/deploy so running timers are saved instead of lost.
 async function flushAll() {
   const pending = [...live.values()].map((p) => finalizePresence(p).catch(() => null));
@@ -756,5 +760,7 @@ async function flushAll() {
 
 module.exports = router;
 module.exports.setBot = setBot;
+module.exports.setDoubtHooks = doubtRoutes.setDoubtHooks;
+module.exports.handleDoubtCallback = doubtRoutes.handleReportCallback;
 module.exports.flushAll = flushAll;
 module.exports._test = { verifyInitData, dayKey, addDays, dow, live, roleOf, canModerate, makeCode };

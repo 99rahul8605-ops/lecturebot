@@ -1100,7 +1100,10 @@ app.use("/api", security.rateLimit({ name: "api", windowMs: 60000, max: 300 }));
 app.use(["/api/coupons/validate", "/api/pay-request", "/api/paytm/initiate", "/api/razorpay/create-order"], security.rateLimit({ name: "pay", windowMs: 60000, max: 12 }));
 app.use(["/api/study/groups/join", "/api/study/groups/preview"], security.rateLimit({ name: "grp-join", windowMs: 60000, max: 10, message: "Too many attempts. Wait a minute and try again." }));
 app.use(["/api/spin", "/api/access", "/api/rewards/redeem", "/api/rewards/redeem-referral-adsfree"], security.rateLimit({ name: "reward", windowMs: 60000, max: 40 }));
-app.use("/api/study", security.limitBody(20 * 1024));                       // study payloads are tiny: refuse big ones
+app.use("/api/study", (req, res, next) => {
+  const max = req.method === "POST" && req.path === "/doubts/upload" ? 3 * 1024 * 1024 : 20 * 1024;
+  return security.limitBody(max)(req, res, next);
+});
 app.use(express.json({ limit: "10mb", verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
@@ -1813,6 +1816,21 @@ async function startBot() {
   courseRoutes.setLimits({ maxActiveVideos: MAX_ACTIVE_VIDEOS, dailyVideoLimit: DAILY_VIDEO_LIMIT, getTodayIST,
     isOwner: (id) => isOwner(Number(id)), bypassesDailyVideoLimit: (id) => bypassesDailyVideoLimit(id) });
   studyRoutes.setBot(bot);
+  const DOUBT_STORAGE_CHANNEL_ID = process.env.DOUBT_STORAGE_CHANNEL_ID ? parseInt(process.env.DOUBT_STORAGE_CHANNEL_ID, 10) : null;
+  if (!DOUBT_STORAGE_CHANNEL_ID) console.warn("Warning: DOUBT_STORAGE_CHANNEL_ID not set — Doubt Community image uploads disabled.");
+  studyRoutes.setDoubtHooks({
+    ownerId: OWNER_ID,
+    storageChannelId: Number.isFinite(DOUBT_STORAGE_CHANNEL_ID) ? DOUBT_STORAGE_CHANNEL_ID : null,
+    webUrl: WEB_URL,
+    isOwner: (uid) => isOwner(Number(uid)),
+    isModerator: (uid) => hasBotAdminPower(uid, "banUsers") || hasBotAdminPower(uid, "adminPanel"),
+    canProtectAdmin: (uid) => isOwner(Number(uid)) || !!(courseRoutes.isAnyAdmin && courseRoutes.isAnyAdmin(uid)),
+    isBanned: (uid) => db.bannedUser.isBanned(String(uid)),
+    banUser: (uid, reason, by) => {
+      db.bannedUser.ban({ userId: String(uid), reason, bannedBy: String(by) });
+      deleteAllPendingVideosForUser(bot, parseInt(uid, 10)).catch(() => {});
+    },
+  });
   courseRoutes.setGrantAdsFreeAccess(grantAdsFreeAccess);
   courseRoutes.setNotifyFreeAdsFreeGrant(notifyFreeAdsFreeGrant);
   if (courseRoutes.setBotCommandMenuSync) courseRoutes.setBotCommandMenuSync(syncBotCommandMenu);
@@ -2480,6 +2498,10 @@ async function startBot() {
       const page=parseInt(data.replace("myfiles_page_",""),10);
       await sendMyFilesPage(query.message.chat.id,userId,page,msgId);
       return bot.answerCallbackQuery(query.id);
+    }
+    if(data.startsWith("dr_")){
+      await studyRoutes.handleDoubtCallback(query);
+      return;
     }
     if(data.startsWith("ban_")){
       if(!hasBotAdminPower(userId, 'banUsers')) return bot.answerCallbackQuery(query.id,{text:"❌ Not authorized"});

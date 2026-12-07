@@ -52,7 +52,7 @@
   // ═════════════════════════════════════════════════════════════════════════
   // SHELL
   // ═════════════════════════════════════════════════════════════════════════
-  var TABS = [['timer', 'Timer', 'ti-clock'], ['plan', 'Plan', 'ti-checklist'], ['groups', 'Groups', 'ti-users'], ['stats', 'Stats', 'ti-chart-bar']];
+  var TABS = [['timer', 'Timer', 'ti-clock'], ['plan', 'Plan', 'ti-checklist'], ['groups', 'Groups', 'ti-users'], ['doubts', 'Doubts', 'ti-help-circle'], ['stats', 'Stats', 'ti-chart-bar']];
 
   function shell() {
     var root = $('page-study');
@@ -72,9 +72,10 @@
     var pg = $('page-study'); if (pg) pg.classList.toggle('st-timer-dark', tab === 'timer');                    // Timer = dark focus mode (design)
     document.body.classList.toggle('st-focus', tab === 'timer');
     var btns = document.querySelectorAll('#stSeg button');
-    for (var i = 0; i < btns.length; i++) btns[i].classList.toggle('on', btns[i].getAttribute('data-tab') === (tab === 'room' || tab === 'group' || tab === 'manage' ? 'groups' : tab));
+    for (var i = 0; i < btns.length; i++) btns[i].classList.toggle('on', btns[i].getAttribute('data-tab') === (tab === 'room' || tab === 'group' || tab === 'manage' ? 'groups' : tab === 'doubt' ? 'doubts' : tab));
     var map = { timer: renderTimer, plan: renderPlan, stats: renderStats };
     if (map[tab]) map[tab]();
+    else if (S.doubts && S.doubts[tab]) S.doubts[tab](arg);
     else if (S.social && S.social[tab]) S.social[tab](arg);
     if ($('stScroll')) $('stScroll').scrollTop = 0;
   };
@@ -87,7 +88,7 @@
       restoreTimer();
     } catch (e) { if (!S.me) { $('stBody').innerHTML = '<div class="st-empty">' + esc(S.err(e)) + '</div>'; return; } }
     $('stStreak').innerHTML = S.me.streak ? '<i class="ti ti-flame"></i>' + S.me.streak + ' day' + (S.me.streak > 1 ? 's' : '') : '';
-    S.go(S.tab === 'group' || S.tab === 'manage' || S.tab === 'room' ? 'groups' : S.tab || 'timer');
+    S.go(S.tab === 'group' || S.tab === 'manage' || S.tab === 'room' ? 'groups' : S.tab === 'doubt' ? 'doubts' : S.tab || 'timer');
   };
   S.leave = function () { S.stopPolls(); S.closeSheet(); document.body.classList.remove('st-chat-mode', 'st-focus'); var pg = $('page-study'); if (pg) pg.classList.remove('st-timer-dark'); };   // the timer keeps running in the background
   S.reloadMe = async function () {
