@@ -6,8 +6,7 @@
 <title>EduBot</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-<!-- The selected ad SDK (AdsGram or Monetag) loads dynamically from server-side config. -->
-<!-- __APP_CONFIG__ -->
+<!-- The selected ad SDK (AdsGram or Monetag) loads dynamically from server-side config after Telegram verification. -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@2.44.0/tabler-icons.min.css">
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
@@ -403,6 +402,8 @@ body:not(.light-mode) .countdown-box{background:#1A1812;border-top:1px solid #2B
 /* ── Ban Gate (shown instead of the app for banned users) ───────────────── */
 #banGate{position:fixed;inset:0;background:var(--bg);z-index:99998;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center}
 #banGate.hidden{display:none}
+#tgOnlyGate{position:fixed;inset:0;background:var(--bg);z-index:99999;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center}
+#tgOnlyGate.hidden{display:none}
 #maintenanceGate{position:fixed;inset:0;background:var(--bg);z-index:99998;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center}
 #maintenanceGate.hidden{display:none}
 .ban-logo{width:72px;height:72px;background:linear-gradient(135deg,#e24b4a,#a32d2d);border-radius:18px;display:flex;align-items:center;justify-content:center;font-size:34px;margin:0 auto 20px;box-shadow:0 8px 24px rgba(226,75,74,0.35)}
@@ -505,6 +506,13 @@ body:not(.light-mode) .countdown-box{background:#1A1812;border-top:1px solid #2B
       📩 Contact Support
     </button>
   </div>
+</div>
+
+<!-- TELEGRAM-ONLY GATE (shown when opened outside the Telegram bot Mini App or on 401 auth failure) -->
+<div id="tgOnlyGate" class="hidden">
+  <div class="ban-logo">⛔</div>
+  <div class="ban-title">Unauthorized Access</div>
+  <div class="ban-sub">This app only works inside the official Telegram bot Mini App. Opening this link directly in a browser is not allowed.</div>
 </div>
 
 <!-- MAINTENANCE GATE (shown instead of the app when the owner has maintenance
@@ -1169,6 +1177,13 @@ function _purgeUserCaches() {
       if (k.indexOf('edubot_batches') === 0 || k.indexOf('edubot_access_expires') === 0) localStorage.removeItem(k);
     });
   } catch(e) {}
+}
+function _showUnauthorizedGate() {
+  _purgeUserCaches();
+  var gate = document.getElementById('tgOnlyGate');
+  if (gate) gate.classList.remove('hidden');
+  var vs = document.getElementById('verifyingScreen');
+  if (vs) vs.classList.add('vs-gone');
 }
 if (tg) {
   tg.ready();
@@ -2527,7 +2542,16 @@ function applyModerationUI() {
 }
 async function checkAdminAccess() {
   try {
-    var config = window.__APP_CONFIG__ || {};
+    // Role state and runtime config both come from a signed Telegram initData check on the server.
+    // Never expose /api/config publicly or trust a client-side UID comparison for delegated admins.
+    var roleRes = await fetch('/api/admin/me', { headers: { 'x-tg-init-data': tg ? tg.initData : '' } });
+    if (roleRes.status === 401 || roleRes.status === 403 || !roleRes.ok) {
+      isOwner = false; isAdmin = false; adminPermissions = [];
+      _showUnauthorizedGate();
+      return false;
+    }
+    var role = await roleRes.json();
+    var config = (role && role.config) || {};
     if (config.botUsername) window._botUsername = config.botUsername;
     window._maxActiveVideos = config.maxActiveVideos || 3;      // lecture videos allowed in the chat at once
     window._dailyVideoLimit = config.dailyVideoLimit || 10;
@@ -2547,10 +2571,6 @@ async function checkAdminAccess() {
     if (accessHint && _adsPaused) accessHint.textContent = 'Free learning — ads paused';
     _adsgramBlockId = config.adsgramBlockId || '';
 
-    // Role state comes from a signed Telegram initData check on the server.
-    // Never trust a client-side UID comparison for delegated admins.
-    var roleRes = await fetch('/api/admin/me', { headers: { 'x-tg-init-data': tg ? tg.initData : '' } });
-    var role = await roleRes.json();
     window._isOwnerUser = !!role.isOwner;
     isOwner = !!role.isOwner;
     isAdmin = !!role.isAdmin;
@@ -2559,8 +2579,10 @@ async function checkAdminAccess() {
     if (hasPanelSection) document.getElementById('adminBtn').classList.add('visible');
     else document.getElementById('adminBtn').classList.remove('visible');
     syncAdminUiPermissions();
+    return true;
   } catch(e) {
     isOwner = false; isAdmin = false; adminPermissions = [];
+    return false;
   }
 }
 
@@ -3446,17 +3468,12 @@ function buyBatch(bid) {
   document.getElementById('payRazorpayFlow').style.display = isRazorpay ? '' : 'none';
 
   if (!isPaytm && !isRazorpay) {
-  // Generate QR via our own server (/api/payment-qr) — it builds the UPI link itself
-  // (using the server's UPI_ID/UPI_NAME) and overlays public/logo.png in the center.
+  // Generate QR via signed /api/payment-qr URL obtained from authenticated /api/payment-qr-url
   var payNowBtn = document.getElementById('payNowBtn');
   if (upi && b.price) {
-    document.getElementById('payQrImg').src = _paymentQrUrl(b.price, b.name);
-    payNowBtn.disabled = false;
-    payNowBtn.classList.remove('disabled');
+    _loadSignedPayQr(b.price, b.name, payNowBtn);
   } else if (upi) {
-    document.getElementById('payQrImg').src = _paymentQrUrl(null, b.name);
-    payNowBtn.disabled = false;
-    payNowBtn.classList.remove('disabled');
+    _loadSignedPayQr(null, b.name, payNowBtn);
   } else {
     document.getElementById('payQrImg').src = '';
     payNowBtn.disabled = true;
@@ -3752,22 +3769,34 @@ async function payWithRazorpay() {
 }
 
 
-// Builds the URL for our own /api/payment-qr endpoint (server builds the UPI link and
-// overlays public/logo.png). amount can be a number or null/0 (no am= param, generic QR).
-function _paymentQrUrl(amount, batchName) {
-  var params = 'note=' + encodeURIComponent((batchName || 'batch').slice(0, 40));
-  if (amount) params += '&amount=' + Number(amount).toFixed(2);
-  return location.origin + '/api/payment-qr?' + params + '&_t=' + Date.now();
+// Fetches a short-lived HMAC-signed /api/payment-qr URL so direct unauthenticated requests
+// to /api/payment-qr return 401 while <img> and tg.downloadFile work inside the Mini App.
+var _qrReqSeq = 0;
+async function _loadSignedPayQr(amount, batchName, payNowBtn) {
+  var seq = ++_qrReqSeq;
+  var img = document.getElementById('payQrImg');
+  var btn = payNowBtn || document.getElementById('payNowBtn');
+  if (img) img.removeAttribute('src');
+  if (btn) { btn.disabled = true; btn.classList.add('disabled'); }
+  try {
+    var params = 'note=' + encodeURIComponent((batchName || 'batch').slice(0, 40));
+    if (amount) params += '&amount=' + Number(amount).toFixed(2);
+    var res = await apiFetch('/api/payment-qr-url?' + params);
+    if (seq !== _qrReqSeq) return;
+    if (res && res.url && img) {
+      img.src = location.origin + res.url;
+      if (btn) { btn.disabled = false; btn.classList.remove('disabled'); }
+    }
+  } catch (e) {
+    if (seq === _qrReqSeq && img) img.src = '';
+  }
 }
 
 function _updatePayQr(amount) {
   var upi = window._upiId || '';
   var b = batches.find(x => x._id === _payBatchId);
   if (upi && amount) {
-    document.getElementById('payQrImg').src = _paymentQrUrl(amount, b ? b.name : '');
-    var payNowBtn = document.getElementById('payNowBtn');
-    payNowBtn.disabled = false;
-    payNowBtn.classList.remove('disabled');
+    _loadSignedPayQr(amount, b ? b.name : '', document.getElementById('payNowBtn'));
   }
 }
 
@@ -5184,10 +5213,15 @@ async function reportDeviceFingerprint() {
 }
 
 async function init() {
+  if (!(tg && tg.initData && String(tg.initData).trim().length > 0)) {
+    _showUnauthorizedGate();
+    return;
+  }
   initTheme();
   _loadWatchedLectures();
   _animateVsBar();
-  await checkAdminAccess();
+  var authed = await checkAdminAccess();
+  if (!authed) { _showUnauthorizedGate(); return; }
 
   var underMaintenance = await checkMaintenanceMode();
   if (underMaintenance) { _hideVS(); return; }

@@ -129,4 +129,33 @@ describe("Root Security Fixes — Models, Study Isolation & Moderation", () => {
       StudyDoubtReport.findById = origFindById;
     }
   });
+
+  it("rejects unauthenticated /admin/me and validates scoped QR/channel signed queries", () => {
+    const security = require("../security");
+    const courseRouter = require("../routes/course");
+    const { signMediaQuery, verifyMediaQuery } = require("../lib/doubt-media");
+
+    assert.equal(security.getTgUser({ headers: {} }), null);
+    assert.equal(security.getTgUser({ headers: { "x-tg-init-data": "user=%7B%22id%22%3A1%7D&hash=bad" } }), null);
+
+    const layer = courseRouter.stack.find((l) => l.route && l.route.path === "/admin/me" && l.route.methods.get);
+    assert.ok(layer, "/admin/me route must exist");
+    let statusCode = 200;
+    let body = null;
+    const fakeRes = {
+      status(code) { statusCode = code; return this; },
+      json(obj) { body = obj; return this; },
+    };
+    layer.route.stack[0].handle({ headers: {}, query: {} }, fakeRes);
+    assert.equal(statusCode, 401);
+    assert.ok(body && /unauthorized/i.test(body.error));
+
+    const qrQs = new URLSearchParams(signMediaQuery("qr:199.00:CA_Inter", 60));
+    assert.equal(verifyMediaQuery("qr:199.00:CA_Inter", qrQs.get("exp"), qrQs.get("sig")), true);
+    assert.equal(verifyMediaQuery("qr:1.00:CA_Inter", qrQs.get("exp"), qrQs.get("sig")), false);
+
+    const chQs = new URLSearchParams(signMediaQuery("ch:-100123456", 60));
+    assert.equal(verifyMediaQuery("ch:-100123456", chQs.get("exp"), chQs.get("sig")), true);
+    assert.equal(verifyMediaQuery("ch:-100999999", chQs.get("exp"), chQs.get("sig")), false);
+  });
 });

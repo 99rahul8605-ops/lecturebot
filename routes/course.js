@@ -6,8 +6,15 @@ const mongoose = require("mongoose");
 const Batch = require("../models/Course");
 const db = require("../sqlite-manager");
 
+const {
+  signMediaQuery,
+  verifyMediaQuery,
+} = require("../lib/doubt-media");
+
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const OWNER_ID = parseInt(process.env.OWNER_ID || "0");
+let _getClientConfig = null;
+function setClientConfigProvider(fn) { _getClientConfig = typeof fn === 'function' ? fn : null; }
 // Real-time activity log group — same one server.js posts lecture-call logs
 // to. Referral events get logged here too (see /refer/record below).
 const LOGS_GROUP_ID = process.env.LOGS_GROUP_ID ? parseInt(process.env.LOGS_GROUP_ID) : null;
@@ -212,11 +219,16 @@ function requireInternal(req, res, next) {
 // Current role/permissions for the logged-in Telegram WebApp user.
 router.get('/admin/me', (req, res) => {
   const user = getVerifiedWebAppUser(req);
-  if (!user) return res.json({ isOwner: false, isAdmin: false, permissions: [] });
+  if (!user) return res.status(401).json({ error: 'Unauthorized — Open inside Telegram Mini App only.' });
   const owner = Number(user.id) === OWNER_ID;
   const rec = owner ? null : getAdminRecord(user.id);
   const permissions = owner ? ADMIN_POWER_DEFS.map(p => p.id) : (rec ? sanitizePermissions(rec.permissions) : []);
-  res.json({ isOwner: owner, isAdmin: owner || permissions.length > 0, permissions });
+  res.json({
+    isOwner: owner,
+    isAdmin: owner || permissions.length > 0,
+    permissions,
+    config: _getClientConfig ? _getClientConfig() : undefined,
+  });
 });
 
 // Owner-only admin manager. The owner cannot be removed or downgraded here.
@@ -1037,8 +1049,9 @@ const announcementSchema = new mongoose.Schema({ emoji: { type: String, default:
 const Announcement = mongoose.model("Announcement", announcementSchema);
 
 router.get("/announcements", (req, res) => {
+  if (!security.isInternal(req) && !getVerifiedWebAppUser(req)) return res.status(401).json({ error: "Unauthorized" });
   try { res.json(db.announcement.getAll()); }
-  catch (e) { res.status(500).json({ error: e.message }); }
+  catch (e) { res.status(500).json({ error: "Server error" }); }
 });
 
 router.post("/announcements", verifyPower('announcements'), async (req, res) => {
@@ -1804,7 +1817,7 @@ const _lastDeviceCheckAt = new Map();
 router.post('/device-check', (req, res) => {
   try {
     const userId = getRequestUserId(req);
-    if (!userId) return res.json({ ok: false });
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
     if (isUserBanned(userId)) return res.status(403).json({ ok: false, error: 'Account banned' });
 
     const now = Date.now();
@@ -1837,21 +1850,18 @@ router.post('/device-check', (req, res) => {
 router.get('/banned/me', (req, res) => {
   try {
     const userId = getRequestUserId(req);
-    if (!userId) return res.json({ banned: false });
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
     const banned = db.bannedUser.isBanned(userId);
     res.json({ banned });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
-// GET — is the current user exempt from the ad-blocker hard-block gate?
-// Owner is exempt automatically on the frontend before this is ever called;
-// this covers the additional per-user exemption list (/exemptads command).
 router.get('/adblock-exempt/me', (req, res) => {
   try {
     const userId = getRequestUserId(req);
-    if (!userId) return res.json({ exempt: false });
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
     res.json({ exempt: db.adblockExempt.isExempt(userId) });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // GET — full list of lectureIds this user has marked watched
@@ -1912,6 +1922,7 @@ function getForceJoinChannels() {
 }
 
 router.get('/force-join/channels', (req, res) => {
+  if (!security.isInternal(req) && !getVerifiedWebAppUser(req)) return res.status(401).json({ error: 'Unauthorized' });
   const channels = getForceJoinChannels();
   res.json({ channels, required: channels.length > 0 });
 });
@@ -1950,6 +1961,8 @@ async function getChannelInfo(chatId, botToken) {
 router.get('/channel-photo', wrap(async (req, res) => {
   const chatId = String(req.query.id || '').trim();
   if (!chatId) return res.status(400).json({ error: 'Missing id' });
+  const hasAuth = !!(security.isInternal(req) || getVerifiedWebAppUser(req) || verifyMediaQuery('ch:' + chatId, req.query.exp, req.query.sig));
+  if (!hasAuth) return res.status(401).json({ error: 'Unauthorized' });
   const allowedIds = new Set(getForceJoinChannels().map(c => c.id));
   if (!allowedIds.has(chatId)) return res.status(404).json({ error: 'No photo' });
   const TOKEN = process.env.BOT_TOKEN;
@@ -1978,6 +1991,7 @@ router.get('/channel-photo', wrap(async (req, res) => {
 }));
 
 router.post('/force-join/check', wrap(async (req, res) => {
+  if (!security.isInternal(req) && !getVerifiedWebAppUser(req)) return res.status(401).json({ error: 'Unauthorized' });
   const { userId } = req.body || {};
   if (!userId) return res.status(400).json({ error: 'userId required' });
   if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
@@ -1992,7 +2006,7 @@ router.post('/force-join/check', wrap(async (req, res) => {
     ]);
     const status = memberData.result && memberData.result.status;
     const joined = ['member','administrator','creator'].includes(status);
-    const proxyPhoto = info._photoUrl ? '/api/channel-photo?id=' + encodeURIComponent(ch.id) : null;
+    const proxyPhoto = info._photoUrl ? '/api/channel-photo?id=' + encodeURIComponent(ch.id) + '&' + signMediaQuery('ch:' + ch.id, 1800) : null;
     return { id: ch.id, name: ch.name !== ('Channel '+(channels.indexOf(ch)+1)) ? ch.name : (info.title||ch.name), link: ch.link||info.redirectLink||null, photoUrl: proxyPhoto, joined, status: status||'not_member' };
   }));
   res.json({ allJoined: results.every(c => c.joined), channels: results });
@@ -2353,5 +2367,6 @@ module.exports.getSpinDailyLimit = getSpinDailyLimit;
 module.exports.hasAdminPower = hasAdminPower;
 module.exports.isAnyAdmin = isAnyAdmin;
 module.exports.hasPremiumAccess = hasPremiumAccess;
+module.exports.setClientConfigProvider = setClientConfigProvider;
 module.exports.ADMIN_POWER_DEFS = ADMIN_POWER_DEFS;
 module.exports.buildStatsSnapshot = buildStatsSnapshot;

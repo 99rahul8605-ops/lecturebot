@@ -1154,6 +1154,16 @@ app.use("/api/batches", express.json({ limit: "2mb" }));
 app.use(express.json({ limit: "256kb" }));
 app.use(express.urlencoded({ extended: true, limit: "256kb" }));
 
+// Strict Telegram Mini App API gatekeeper: every /api/* route rejects unauthenticated browsers
+// with 401 Unauthorized, except signed external payment webhooks/callbacks and HMAC-signed media URLs.
+app.use("/api", (req, res, next) => {
+  const p = req.path || "";
+  if (p === "/paytm/callback" || p === "/razorpay/webhook") return next();
+  if (p.startsWith("/study/doubts/media/") || p === "/channel-photo" || p === "/payment-qr") return next();
+  if (security.isInternal(req) || security.getTgUser(req)) return next();
+  return res.status(401).json({ error: "Unauthorized — Open this app inside the Telegram bot only." });
+});
+
 app.get("/health", (req, res) => {
   if (!security.isInternal(req)) return res.status(200).json({ status: "ok" });
   return res.json({ status: "ok", uptime: process.uptime(), mongo: mongoose.connection.readyState === 1 ? "connected" : "disconnected", sqlite: "active" });
@@ -1209,9 +1219,9 @@ app.get("/api/adsfree/status", (req, res) => {
 // called, but it's double-checked here too in case that ever changes).
 app.get("/api/maintenance/status", (req, res) => {
   const tg = security.getTgUser(req);
+  if (!tg) return apiErr(res, 401, "TELEGRAM_AUTH_INVALID", "Open this from the Telegram Mini App");
   const active = !!db.settings.get("maintenance_mode", false);
   if (!active) return apiOk(res, { show: false }, { service: "maintenance" });
-  if (!tg) return apiOk(res, { show: true }, { service: "maintenance" });
   const userId = String(tg.id);
   if (isOwner(Number(userId))) return apiOk(res, { show: false }, { service: "maintenance" });
   const allowed = db.settings.get("maintenance_allowlist", []);
@@ -1231,16 +1241,40 @@ async function _getCachedQrLogo(logoSize) {
   return logoImg;
 }
 
+const { signMediaQuery, verifyMediaQuery } = require("./lib/doubt-media");
+function _qrSigTarget(amountStr, note) {
+  return `qr:${String(amountStr || "")}:${String(note || "Payment").slice(0, 40)}`;
+}
+
+app.get("/api/payment-qr-url", (req, res) => {
+  const tg = security.getTgUser(req);
+  if (!tg) return res.status(401).json({ error: "Unauthorized" });
+  const rawAmt = req.query.amount != null && req.query.amount !== "" ? Number(req.query.amount) : null;
+  if (rawAmt !== null && (!Number.isFinite(rawAmt) || rawAmt <= 0 || rawAmt > 500000)) {
+    return res.status(400).json({ error: "Invalid amount" });
+  }
+  const amountStr = rawAmt && rawAmt > 0 ? rawAmt.toFixed(2) : "";
+  const note = (req.query.note || "Payment").toString().slice(0, 40);
+  const qs = new URLSearchParams({ note });
+  if (amountStr) qs.set("amount", amountStr);
+  const sigQs = signMediaQuery(_qrSigTarget(amountStr, note), 1800);
+  res.json({ url: `/api/payment-qr?${qs.toString()}&${sigQs}` });
+});
+
 const qrRateLimiter = security.rateLimit({ name: "qr", windowMs: 60000, max: 30 });
 app.get("/api/payment-qr", qrRateLimiter, async (req, res) => {
   try {
-    if (!QRCode || !JimpLib) return res.status(503).send("QR generator not installed on server. Run: npm install qrcode jimp --save");
-    if (!UPI_ID) return res.status(404).send("UPI_ID not configured");
-    const rawAmt = req.query.amount != null ? Number(req.query.amount) : null;
+    const rawAmt = req.query.amount != null && req.query.amount !== "" ? Number(req.query.amount) : null;
     if (rawAmt !== null && (!Number.isFinite(rawAmt) || rawAmt <= 0 || rawAmt > 500000)) {
       return res.status(400).send("Invalid amount");
     }
+    const amountStr = rawAmt && rawAmt > 0 ? rawAmt.toFixed(2) : "";
     const note = (req.query.note || "Payment").toString().slice(0, 40);
+    const hasAuth = !!(security.isInternal(req) || security.getTgUser(req) || verifyMediaQuery(_qrSigTarget(amountStr, note), req.query.exp, req.query.sig));
+    if (!hasAuth) return res.status(401).json({ error: "Unauthorized" });
+
+    if (!QRCode || !JimpLib) return res.status(503).send("QR generator not installed on server. Run: npm install qrcode jimp --save");
+    if (!UPI_ID) return res.status(404).send("UPI_ID not configured");
 
     let upiStr = `upi://pay?pa=${encodeURIComponent(UPI_ID)}&pn=${encodeURIComponent(UPI_NAME || "Payment")}`;
     if (rawAmt && rawAmt > 0) upiStr += `&am=${rawAmt.toFixed(2)}`;
@@ -1274,6 +1308,7 @@ app.get("/api/payment-qr", qrRateLimiter, async (req, res) => {
 });
 
 const courseRoutes = require("./routes/course");
+courseRoutes.setClientConfigProvider(getClientConfig);
 function hasBotAdminPower(userId, power) {
   return isOwner(Number(userId)) || !!(courseRoutes.hasAdminPower && courseRoutes.hasAdminPower(userId, power));
 }
@@ -1789,6 +1824,10 @@ app.post("/api/razorpay/verify", async (req, res) => {
 // confirm that the deployed URL is reachable and that a webhook secret exists.
 // It intentionally never returns the secret itself.
 app.get("/api/razorpay/webhook/health", (req, res) => {
+  const tg = security.getTgUser(req);
+  if (!security.isInternal(req) && !(tg && isOwner(Number(tg.id)))) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
   res.status(200).json({
     ok: true,
     provider: PAYMENT_PROVIDER,
@@ -1890,6 +1929,7 @@ let _mnSdkInFlight = null;
 const MN_SDK_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 app.get("/mn-sdk.js", async (req, res) => {
+  if (ADS_PAUSED) return res.status(401).type("application/javascript").send("// Unauthorized");
   res.set("Content-Type", "application/javascript");
   res.set("X-Content-Type-Options", "nosniff");
   try {
@@ -1918,29 +1958,9 @@ app.get("/mn-sdk.js", async (req, res) => {
 
 app.use(security.expressErrorHandler);
 const _indexHtmlPath = path.join(__dirname, "public", "index.html");
-let _cachedIndexTpl = null;
 function sendServerRenderedIndex(req, res) {
-  try {
-    const stat = fs.statSync(_indexHtmlPath);
-    if (!_cachedIndexTpl || _cachedIndexTpl.mtimeMs !== stat.mtimeMs) {
-      _cachedIndexTpl = { mtimeMs: stat.mtimeMs, html: fs.readFileSync(_indexHtmlPath, "utf8") };
-    }
-    const safeCfgJson = JSON.stringify(getClientConfig())
-      .replace(/</g, "\\u003c")
-      .replace(/>/g, "\\u003e")
-      .replace(/&/g, "\\u0026")
-      .replace(/\u2028/g, "\\u2028")
-      .replace(/\u2029/g, "\\u2029");
-    const bootstrapTag = `<script>window.__APP_CONFIG__=${safeCfgJson};</script>`;
-    const rendered = _cachedIndexTpl.html.includes("<!-- __APP_CONFIG__ -->")
-      ? _cachedIndexTpl.html.replace("<!-- __APP_CONFIG__ -->", bootstrapTag)
-      : _cachedIndexTpl.html.replace("</head>", `${bootstrapTag}\n</head>`);
-    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-    res.type("html").send(rendered);
-  } catch (err) {
-    console.error("Failed to render index.html:", err.message);
-    res.status(500).send("Server error");
-  }
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  res.sendFile(_indexHtmlPath);
 }
 
 const noCacheStatic = (res, filePath) => {
