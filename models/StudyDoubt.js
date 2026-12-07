@@ -32,6 +32,8 @@ const StudyDoubt = getModel("StudyDoubt", new Schema({
   commentCount: { type: Number, default: 0, min: 0 },
   solved: { type: Boolean, default: false, index: true },
   solvedAt: { type: Date, default: null },
+  acceptedCommentId: { type: Schema.Types.ObjectId, default: null },
+  rewardedUserId: { type: String, default: "" },
   deleted: { type: Boolean, default: false, index: true },
   deletedBy: { type: String, default: "" },
 }, { timestamps: true }), [
@@ -46,6 +48,7 @@ const StudyDoubtComment = getModel("StudyDoubtComment", new Schema({
   authorName: { type: String, default: "Student", maxlength: 40 },
   text: { type: String, default: "", maxlength: 1000 },
   image: { type: mediaRefSchema, default: null },
+  isSolution: { type: Boolean, default: false },
   deleted: { type: Boolean, default: false },
   deletedBy: { type: String, default: "" },
 }, { timestamps: true }), [
@@ -74,4 +77,11 @@ const StudyDoubtReport = getModel("StudyDoubtReport", new Schema({
   [{ status: 1, createdAt: -1 }],
 ]);
 
-module.exports = { StudyDoubt, StudyDoubtComment, StudyDoubtReport };
+const StudyDoubtFollow = getModel("StudyDoubtFollow", new Schema({
+  followerId: { type: String, required: true },
+  targetId: { type: String, required: true, index: true },
+}, { timestamps: { createdAt: true, updatedAt: false } }), [
+  [{ followerId: 1, targetId: 1 }, { unique: true }],
+]);
+
+module.exports = { StudyDoubt, StudyDoubtComment, StudyDoubtReport, StudyDoubtFollow };

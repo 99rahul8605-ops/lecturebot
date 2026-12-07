@@ -1,6 +1,7 @@
 /**
- * study-doubts.js — Study tab Doubt Community (feed, detail thread, image upload,
- * likes, author solved toggle, reporting, and admin moderation queue).
+ * study-doubts.js — Study tab Doubt Community (live feed & comments, profile
+ * photo avatars, follow/unfollow + student profile sheet, DM image download,
+ * likes, accepted solutions + solver rank board, reporting & admin moderation).
  * Extends window.Study (see study.js). Backend: /api/study/doubts/*
  */
 (function () {
@@ -8,7 +9,7 @@
   var DB = S.doubts = {};
 
   var state = {
-    filter: 'all',     // all | open | solved | mine | reports
+    filter: 'all',     // all | open | solved | following | mine | rankings | reports
     q: '',
     items: [],
     hasMore: false,
@@ -22,6 +23,7 @@
     comments: [],
     composerImage: null, // { mediaToken, previewUrl }
     uploading: false,
+    detailSig: '',
   };
 
   function body() { return $('stBody'); }
@@ -39,14 +41,31 @@
     return new Date(iso).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
   }
 
-  function av(name) {
-    return '<span class="st-db-av" style="background:' + S.avatarColor(name) + '">' + S.initial(name) + '</span>';
+  function av(name, avatarUrl, sizeClass) {
+    var imgHtml = avatarUrl
+      ? '<img src="' + esc(avatarUrl) + '" alt="" loading="lazy" onerror="this.remove()">'
+      : '';
+    return (
+      '<span class="st-db-av' + (sizeClass ? ' ' + sizeClass : '') + '" style="background:' + S.avatarColor(name) + '">' +
+        '<span class="st-db-av-ini">' + S.initial(name) + '</span>' +
+        imgHtml +
+      '</span>'
+    );
   }
 
   function statusBadge(solved) {
     return solved
       ? '<span class="st-db-status is-solved"><i class="ti ti-circle-check"></i>Solved</span>'
       : '<span class="st-db-status is-open"><i class="ti ti-circle-dot"></i>Open</span>';
+  }
+
+  function followBtnHtml(handle, following, mine) {
+    if (mine || !handle) return '';
+    return (
+      '<button class="st-db-follow-btn' + (following ? ' on' : '') + '" data-act="dbFollow" data-h="' + esc(handle) + '">' +
+        (following ? 'Following' : 'Follow') +
+      '</button>'
+    );
   }
 
   // Client-side resize + JPEG compression before sending to server.
@@ -109,11 +128,38 @@
     document.body.appendChild(el);
   }
 
+  function showDmPopup(title, subtitle) {
+    var existing = $('stDbDmPopup');
+    if (existing) existing.remove();
+    var el = document.createElement('div');
+    el.id = 'stDbDmPopup';
+    el.className = 'st-db-popup-wrap';
+    el.innerHTML =
+      '<div class="st-db-popup-card" role="dialog" aria-modal="true">' +
+        '<div class="st-db-popup-ic"><i class="ti ti-brand-telegram"></i></div>' +
+        '<h3 class="st-db-popup-title">' + esc(title || 'Post delivered to your DM') + '</h3>' +
+        '<p class="st-db-popup-sub">' + esc(subtitle || 'Check your Telegram bot chat for the photo and caption') + '</p>' +
+        '<div class="st-db-popup-btns">' +
+          '<button type="button" class="st-db-popup-btn" id="dbDmOpenBot">Open bot</button>' +
+          '<button type="button" class="st-db-popup-btn is-primary" id="dbDmClose">Done</button>' +
+        '</div>' +
+      '</div>';
+    el.addEventListener('click', function (ev) {
+      if (ev.target === el || ev.target.id === 'dbDmClose') el.remove();
+      else if (ev.target.id === 'dbDmOpenBot') {
+        el.remove();
+        if (typeof window.openBotChat === 'function') window.openBotChat();
+      }
+    });
+    document.body.appendChild(el);
+  }
+
   // ═════════════════════════ DOUBTS FEED ═════════════════════════
+  var feedPolling = false;
   DB.doubts = async function () {
     body().innerHTML =
       '<div class="st-db-head">' +
-        '<div><h2 class="st-db-title">Doubts</h2><p class="st-db-sub">Ask questions and share worked solutions</p></div>' +
+        '<div><h2 class="st-db-title">Doubts</h2><p class="st-db-sub">Ask questions and earn points by solving doubts</p></div>' +
         '<button class="st-db-primary" data-act="dbAsk"><i class="ti ti-plus"></i>Ask doubt</button>' +
       '</div>' +
       '<div class="st-db-search"><i class="ti ti-search"></i><input id="dbSearch" maxlength="80" placeholder="Search doubts" value="' + esc(state.q) + '" aria-label="Search doubts"></div>' +
@@ -127,14 +173,26 @@
         state.q = searchEl.value.trim();
         clearTimeout(searchTimer);
         searchTimer = setTimeout(function () {
-          if (state.filter !== 'reports') loadFeed(false);
+          if (state.filter !== 'reports' && state.filter !== 'rankings') loadFeed(false, false);
         }, 260);
       });
     }
 
     renderFilterChips();
     if (state.filter === 'reports') await loadReports();
-    else await loadFeed(false);
+    else if (state.filter === 'rankings') await loadRankings();
+    else await loadFeed(false, false);
+
+    // Gentle background refresh so new doubts/likes/solved states appear live
+    var skipFirstFeedPoll = true;
+    S.poll(function () {
+      if (skipFirstFeedPoll) { skipFirstFeedPoll = false; return; }
+      if (S.tab !== 'doubts') return;
+      if (state.filter === 'reports' || state.filter === 'rankings') return;
+      if (state.items.length > 20 || feedPolling) return;
+      feedPolling = true;
+      loadFeed(false, true).finally(function () { feedPolling = false; });
+    }, 10000);
   };
 
   function renderFilterChips() {
@@ -144,7 +202,9 @@
       ['all', 'All'],
       ['open', 'Open'],
       ['solved', 'Solved'],
+      ['following', 'Following'],
       ['mine', 'Mine'],
+      ['rankings', 'Rankings'],
     ];
     if (state.isModerator) {
       chips.push(['reports', 'Reports' + (state.openReportCount ? ' (' + state.openReportCount + ')' : '')]);
@@ -155,10 +215,10 @@
     }).join('');
   }
 
-  async function loadFeed(append) {
+  async function loadFeed(append, quiet) {
     var feed = $('dbFeed');
     if (!feed) return;
-    if (!append) feed.innerHTML = '<div class="st-db-empty">Loading doubts</div>';
+    if (!append && !quiet) feed.innerHTML = '<div class="st-db-empty">Loading doubts</div>';
     try {
       var qs = '?filter=' + encodeURIComponent(state.filter);
       if (state.q) qs += '&q=' + encodeURIComponent(state.q);
@@ -166,6 +226,8 @@
         qs += '&before=' + encodeURIComponent(state.items[state.items.length - 1].createdAt);
       }
       var d = await S.api('/doubts' + qs);
+      if (!$('dbFeed') || S.tab !== 'doubts') return;
+      if (state.filter === 'reports' || state.filter === 'rankings') return;
       state.isModerator = !!d.isModerator;
       state.openReportCount = Number(d.openReportCount || 0);
       state.suspendedUntil = d.suspendedUntil || null;
@@ -177,7 +239,7 @@
       renderFilterChips();
       renderFeed();
     } catch (e) {
-      if (feed) feed.innerHTML = '<div class="st-db-empty">' + esc(S.err(e)) + '</div>';
+      if (!quiet && feed) feed.innerHTML = '<div class="st-db-empty">' + esc(S.err(e)) + '</div>';
     }
   }
 
@@ -190,7 +252,12 @@
       html += '<div class="st-db-notice"><i class="ti ti-alert-circle"></i><span>Posting is suspended until ' + esc(untilStr) + (state.suspendReason ? ' (' + esc(state.suspendReason) + ')' : '') + '</span></div>';
     }
     if (!state.items.length) {
-      html += '<div class="st-db-empty">' + (state.q ? 'No matching doubts found' : 'No doubts posted yet. Start by asking one') + '</div>';
+      var emptyMsg = state.q
+        ? 'No matching doubts found'
+        : state.filter === 'following'
+          ? 'Follow classmates to see their doubts here'
+          : 'No doubts posted yet. Start by asking one';
+      html += '<div class="st-db-empty">' + emptyMsg + '</div>';
       feed.innerHTML = html;
       return;
     }
@@ -205,11 +272,14 @@
     return (
       '<article class="st-db-card" data-act="dbOpen" data-id="' + esc(d.id) + '">' +
         '<div class="st-db-card-top">' +
-          av(d.authorName) +
-          '<div class="st-db-meta">' +
-            '<span class="st-db-author">' + esc(d.authorName) + (d.mine ? ' (you)' : '') + '</span>' +
-            '<span class="st-db-submeta">' + esc(d.subject) + ' · ' + esc(fmtRel(d.createdAt)) + '</span>' +
-          '</div>' +
+          '<button type="button" class="st-db-user-tap" data-act="dbProfile" data-h="' + esc(d.authorHandle) + '">' +
+            av(d.authorName, d.authorAvatarUrl) +
+            '<span class="st-db-meta">' +
+              '<span class="st-db-author">' + esc(d.authorName) + (d.mine ? ' (you)' : '') + '</span>' +
+              '<span class="st-db-submeta">' + esc(d.subject) + ' · ' + esc(fmtRel(d.createdAt)) + '</span>' +
+            '</span>' +
+          '</button>' +
+          followBtnHtml(d.authorHandle, d.following, d.mine) +
           statusBadge(d.solved) +
         '</div>' +
         '<h3 class="st-db-card-title">' + esc(d.title) + '</h3>' +
@@ -222,6 +292,7 @@
           '</button>' +
           '<span class="st-db-stat"><i class="ti ti-message-circle"></i><span class="st-db-num">' + d.commentCount + '</span></span>' +
           '<span class="st-db-spacer"></span>' +
+          (d.imageUrl ? '<button class="st-db-icon-btn" data-act="dbSendDm" data-did="' + esc(d.id) + '" aria-label="Download image to DM" title="Send photo to DM"><i class="ti ti-download"></i></button>' : '') +
           (!d.mine ? '<button class="st-db-icon-btn" data-act="dbReportOpen" data-type="doubt" data-did="' + esc(d.id) + '" aria-label="Report doubt"><i class="ti ti-flag"></i></button>' : '') +
         '</div>' +
       '</article>'
@@ -232,9 +303,10 @@
     state.filter = el.getAttribute('data-f') || 'all';
     renderFilterChips();
     if (state.filter === 'reports') loadReports();
-    else loadFeed(false);
+    else if (state.filter === 'rankings') loadRankings();
+    else loadFeed(false, false);
   };
-  ACT.dbMore = function () { loadFeed(true); };
+  ACT.dbMore = function () { loadFeed(true, false); };
   ACT.dbOpen = function (el, ev) {
     if (ev && ev.target && ev.target.closest('button')) return;
     S.go('doubt', { id: el.getAttribute('data-id') });
@@ -254,11 +326,118 @@
       if (state.activeDoubt && state.activeDoubt.id === id) {
         state.activeDoubt.liked = !!res.liked;
         state.activeDoubt.likeCount = Number(res.likeCount || 0);
-        renderDetail();
+        paintDetailBody();
       } else {
         renderFeed();
       }
     } catch (e) { S.say(S.err(e), 'error'); }
+  };
+
+  // ═════════════════════════ FOLLOW & STUDENT PROFILE ═════════════════════════
+  function syncFollowingInState(handle, following) {
+    for (var i = 0; i < state.items.length; i++) {
+      if (state.items[i].authorHandle === handle) state.items[i].following = following;
+    }
+    if (state.activeDoubt && state.activeDoubt.authorHandle === handle) {
+      state.activeDoubt.following = following;
+    }
+    for (var j = 0; j < state.comments.length; j++) {
+      if (state.comments[j].authorHandle === handle) state.comments[j].following = following;
+    }
+  }
+
+  ACT.dbFollow = async function (el, ev) {
+    if (ev) ev.stopPropagation();
+    var handle = el.getAttribute('data-h');
+    if (!handle) return;
+    el.disabled = true;
+    try {
+      var res = await S.api('/doubts/users/' + encodeURIComponent(handle) + '/follow', 'POST');
+      var following = !!(res && res.following);
+      syncFollowingInState(handle, following);
+      S.say(following ? 'Following user' : 'Unfollowed user', 'success');
+      if (el.getAttribute('data-sheet') === '1') {
+        el.classList.toggle('on', following);
+        el.textContent = following ? 'Following' : 'Follow';
+        var fc = $('dbProfFollowers');
+        if (fc && typeof res.followerCount === 'number') fc.textContent = res.followerCount;
+        el.disabled = false;
+      }
+      if (S.tab === 'doubt' && state.activeDoubt) {
+        state.detailSig = detailSignature(state.activeDoubt, state.comments);
+        paintDetailBody();
+      } else if (S.tab === 'doubts') {
+        if (state.filter === 'rankings') loadRankings();
+        else if (state.filter === 'following') loadFeed(false, true);
+        else renderFeed();
+      }
+    } catch (e) {
+      S.say(S.err(e), 'error');
+      el.disabled = false;
+    }
+  };
+
+  ACT.dbProfile = async function (el, ev) {
+    if (ev) ev.stopPropagation();
+    var handle = el.getAttribute('data-h');
+    if (!handle) return;
+    S.sheet('<div class="st-db-empty">Loading profile</div>');
+    try {
+      var p = await S.api('/doubts/users/' + encodeURIComponent(handle));
+      var recentHtml = (p.recentDoubts && p.recentDoubts.length)
+        ? '<div class="st-db-sec-head" style="margin-top:12px">Recent doubts</div><div class="st-db-prof-list">' +
+            p.recentDoubts.map(function (d) {
+              return (
+                '<button type="button" class="st-db-prof-item" data-act="dbProfOpenDoubt" data-id="' + esc(d.id) + '">' +
+                  '<span class="st-db-prof-it">' + esc(d.title) + '</span>' +
+                  statusBadge(d.solved) +
+                '</button>'
+              );
+            }).join('') +
+          '</div>'
+        : '<div class="st-db-submeta" style="margin-top:12px">No doubts posted yet</div>';
+
+      S.sheet(
+        '<div class="st-db-prof-head">' +
+          av(p.name, p.avatarUrl, 'lg') +
+          '<div class="st-grow"><h2 class="st-db-sheet-title" style="margin:0">' + esc(p.name) + '</h2>' +
+          '<span class="st-db-submeta">' + (p.mine ? 'Your profile' : 'Community member') + '</span></div>' +
+          (!p.mine ? '<button class="st-db-follow-btn' + (p.following ? ' on' : '') + '" data-act="dbFollow" data-sheet="1" data-h="' + esc(p.handle) + '">' + (p.following ? 'Following' : 'Follow') + '</button>' : '') +
+        '</div>' +
+        '<div class="st-db-prof-stats">' +
+          '<div><b class="st-db-num" id="dbProfFollowers">' + p.followerCount + '</b><small>Followers</small></div>' +
+          '<div><b class="st-db-num">' + p.followingCount + '</b><small>Following</small></div>' +
+          '<div><b class="st-db-num">' + p.points + '</b><small>Points</small></div>' +
+          '<div><b class="st-db-num">' + p.solvedCount + '</b><small>Solved</small></div>' +
+        '</div>' +
+        recentHtml
+      );
+    } catch (e) {
+      S.sheet('<div class="st-db-empty">' + esc(S.err(e)) + '</div>');
+    }
+  };
+
+  ACT.dbProfOpenDoubt = function (el) {
+    var id = el.getAttribute('data-id');
+    S.closeSheet();
+    if (id) S.go('doubt', { id: id });
+  };
+
+  // ═════════════════════════ DOWNLOAD IMAGE TO DM ═════════════════════════
+  ACT.dbSendDm = async function (el, ev) {
+    if (ev) ev.stopPropagation();
+    var did = el.getAttribute('data-did');
+    var cid = el.getAttribute('data-cid') || '';
+    if (!did) return;
+    el.disabled = true;
+    try {
+      var res = await S.api('/doubts/' + encodeURIComponent(did) + '/send-dm', 'POST', cid ? { commentId: cid } : {});
+      showDmPopup((res && res.message) || 'Post delivered to your DM', 'Open your Telegram bot chat to view and save the photo with its caption');
+    } catch (e) {
+      S.say(S.err(e), 'error');
+    } finally {
+      el.disabled = false;
+    }
   };
 
   // ═════════════════════════ ASK DOUBT SHEET ═════════════════════════
@@ -366,18 +545,48 @@
     }
   };
 
-  // ═════════════════════════ DOUBT DETAIL + ANSWERS ═════════════════════════
+  // ═════════════════════════ DOUBT DETAIL + LIVE ANSWERS ═════════════════════════
+  function detailSignature(doubt, comments) {
+    var dSig = doubt ? [doubt.id, doubt.solved ? 1 : 0, doubt.likeCount, doubt.liked ? 1 : 0, doubt.following ? 1 : 0, doubt.acceptedCommentId || ''].join(':') : '';
+    var cSig = (comments || []).map(function (c) { return c.id + (c.isSolution ? '*1' : '*0') + (c.following ? 'f1' : 'f0'); }).join(',');
+    return dSig + '|' + cSig;
+  }
+
   DB.doubt = async function (arg) {
     var id = arg && arg.id;
     if (!id) return S.go('doubts');
     state.composerImage = null;
     state.uploading = false;
+    state.detailSig = '';
     body().innerHTML = '<div class="st-db-empty">Loading doubt</div>';
     try {
       var d = await S.api('/doubts/' + encodeURIComponent(id));
       state.activeDoubt = d.doubt;
       state.comments = d.comments || [];
-      renderDetail();
+      state.detailSig = detailSignature(state.activeDoubt, state.comments);
+      mountDetailShell();
+      paintDetailBody();
+
+      var detailPolling = false;
+      var skipFirstDetailPoll = true;
+      S.poll(function () {
+        if (skipFirstDetailPoll) { skipFirstDetailPoll = false; return; }
+        if (S.tab !== 'doubt' || !state.activeDoubt || state.activeDoubt.id !== id || detailPolling) return;
+        detailPolling = true;
+        S.api('/doubts/' + encodeURIComponent(id))
+          .then(function (fresh) {
+            if (S.tab !== 'doubt' || !fresh || !fresh.doubt) return;
+            var nextSig = detailSignature(fresh.doubt, fresh.comments || []);
+            if (nextSig !== state.detailSig) {
+              state.activeDoubt = fresh.doubt;
+              state.comments = fresh.comments || [];
+              state.detailSig = nextSig;
+              paintDetailBody();
+            }
+          })
+          .catch(function () {})
+          .finally(function () { detailPolling = false; });
+      }, 3500);
     } catch (e) {
       body().innerHTML =
         '<div class="st-db-dhead"><button class="st-back" data-act="dbBack" aria-label="Back"><i class="ti ti-chevron-left"></i></button><span class="st-db-submeta">Doubt</span></div>' +
@@ -385,64 +594,16 @@
     }
   };
 
-  function renderDetail() {
+  // Mount static shell + reply composer once so live polling never resets the text input
+  function mountDetailShell() {
     var d = state.activeDoubt;
     if (!d) return;
-    var canDel = d.mine || state.isModerator;
-    var html =
-      '<div class="st-db-dhead">' +
-        '<button class="st-back" data-act="dbBack" aria-label="Back"><i class="ti ti-chevron-left"></i></button>' +
-        '<div class="st-grow"><div class="st-db-submeta">' + esc(d.subject) + ' · ' + esc(fmtRel(d.createdAt)) + '</div></div>' +
-        statusBadge(d.solved) +
-      '</div>' +
-      '<div class="st-db-detail-card">' +
-        '<div class="st-db-card-top">' +
-          av(d.authorName) +
-          '<div class="st-db-meta"><span class="st-db-author">' + esc(d.authorName) + (d.mine ? ' (you)' : '') + '</span></div>' +
-        '</div>' +
-        '<h2 class="st-db-detail-title">' + esc(d.title) + '</h2>' +
-        (d.body ? '<p class="st-db-detail-body">' + esc(d.body) + '</p>' : '') +
-        (d.imageUrl ? '<div class="st-db-fullimg" data-act="dbZoom" data-src="' + esc(d.imageUrl) + '"><img src="' + esc(d.imageUrl) + '" alt="Doubt photo"></div>' : '') +
-        '<div class="st-db-actions">' +
-          '<button class="st-db-act ' + (d.liked ? 'liked' : '') + '" data-act="dbLike" data-id="' + esc(d.id) + '">' +
-            '<i class="ti ' + (d.liked ? 'ti-heart-filled' : 'ti-heart') + '"></i>' +
-            '<span class="st-db-num">' + d.likeCount + '</span>' +
-          '</button>' +
-          (d.mine
-            ? '<button class="st-db-solve-btn ' + (d.solved ? 'is-solved' : '') + '" data-act="dbToggleSolve" data-id="' + esc(d.id) + '">' +
-                '<i class="ti ' + (d.solved ? 'ti-rotate-2' : 'ti-check') + '"></i>' +
-                (d.solved ? 'Reopen doubt' : 'Mark solved') +
-              '</button>'
-            : '') +
-          '<span class="st-db-spacer"></span>' +
-          (!d.mine ? '<button class="st-db-icon-btn" data-act="dbReportOpen" data-type="doubt" data-did="' + esc(d.id) + '" aria-label="Report doubt"><i class="ti ti-flag"></i></button>' : '') +
-          (canDel ? '<button class="st-db-icon-btn danger" data-act="dbDelDoubt" data-id="' + esc(d.id) + '" aria-label="Delete doubt"><i class="ti ti-trash"></i></button>' : '') +
-        '</div>' +
-      '</div>' +
-      '<div class="st-db-sec-head">Answers <span class="st-db-num">' + state.comments.length + '</span></div>' +
-      '<div class="st-db-comments">' +
-        (state.comments.length
-          ? state.comments.map(function (c) {
-              var cCanDel = c.mine || state.isModerator;
-              return (
-                '<div class="st-db-comment">' +
-                  '<div class="st-db-card-top">' +
-                    av(c.authorName) +
-                    '<div class="st-db-meta">' +
-                      '<span class="st-db-author">' + esc(c.authorName) + (c.mine ? ' (you)' : '') + '</span>' +
-                      '<span class="st-db-submeta">' + esc(fmtRel(c.createdAt)) + '</span>' +
-                    '</div>' +
-                    (!c.mine ? '<button class="st-db-icon-btn" data-act="dbReportOpen" data-type="comment" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Report answer"><i class="ti ti-flag"></i></button>' : '') +
-                    (cCanDel ? '<button class="st-db-icon-btn danger" data-act="dbDelComment" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Delete answer"><i class="ti ti-trash"></i></button>' : '') +
-                  '</div>' +
-                  (c.text ? '<p class="st-db-comment-text">' + esc(c.text) + '</p>' : '') +
-                  (c.imageUrl ? '<div class="st-db-fullimg is-comment" data-act="dbZoom" data-src="' + esc(c.imageUrl) + '"><img src="' + esc(c.imageUrl) + '" alt="Answer photo" loading="lazy"></div>' : '') +
-                '</div>'
-              );
-            }).join('')
-          : '<div class="st-db-empty">No answers yet. Share yours below</div>') +
-      '</div>' +
-      '<div class="st-db-composer">' +
+    body().innerHTML =
+      '<div id="dbDetailHead"></div>' +
+      '<div id="dbDetailMain"></div>' +
+      '<div id="dbCommentsHead" class="st-db-sec-head"></div>' +
+      '<div id="dbCommentsList" class="st-db-comments"></div>' +
+      '<div class="st-db-composer" id="dbReplyComposer">' +
         '<div id="dbReplyPreview"></div>' +
         '<div class="st-db-comp-row">' +
           (state.imageUploadsEnabled
@@ -454,7 +615,6 @@
         '</div>' +
       '</div>';
 
-    body().innerHTML = html;
     renderReplyPreview();
 
     var rf = $('dbReplyFile');
@@ -488,6 +648,90 @@
     }
   }
 
+  function paintDetailBody() {
+    var d = state.activeDoubt;
+    if (!d || !$('dbDetailHead')) return;
+    var canDel = d.mine || state.isModerator;
+
+    $('dbDetailHead').innerHTML =
+      '<div class="st-db-dhead">' +
+        '<button class="st-back" data-act="dbBack" aria-label="Back"><i class="ti ti-chevron-left"></i></button>' +
+        '<div class="st-grow"><div class="st-db-submeta">' + esc(d.subject) + ' · ' + esc(fmtRel(d.createdAt)) + '</div></div>' +
+        '<span class="st-db-live-dot" title="Live updates active"><i></i>Live</span>' +
+        statusBadge(d.solved) +
+      '</div>';
+
+    $('dbDetailMain').innerHTML =
+      '<div class="st-db-detail-card">' +
+        '<div class="st-db-card-top">' +
+          '<button type="button" class="st-db-user-tap" data-act="dbProfile" data-h="' + esc(d.authorHandle) + '">' +
+            av(d.authorName, d.authorAvatarUrl) +
+            '<span class="st-db-meta"><span class="st-db-author">' + esc(d.authorName) + (d.mine ? ' (you)' : '') + '</span></span>' +
+          '</button>' +
+          followBtnHtml(d.authorHandle, d.following, d.mine) +
+        '</div>' +
+        '<h2 class="st-db-detail-title">' + esc(d.title) + '</h2>' +
+        (d.body ? '<p class="st-db-detail-body">' + esc(d.body) + '</p>' : '') +
+        (d.imageUrl ? '<div class="st-db-fullimg" data-act="dbZoom" data-src="' + esc(d.imageUrl) + '"><img src="' + esc(d.imageUrl) + '" alt="Doubt photo"></div>' : '') +
+        '<div class="st-db-actions">' +
+          '<button class="st-db-act ' + (d.liked ? 'liked' : '') + '" data-act="dbLike" data-id="' + esc(d.id) + '">' +
+            '<i class="ti ' + (d.liked ? 'ti-heart-filled' : 'ti-heart') + '"></i>' +
+            '<span class="st-db-num">' + d.likeCount + '</span>' +
+          '</button>' +
+          (d.imageUrl
+            ? '<button class="st-db-act" data-act="dbSendDm" data-did="' + esc(d.id) + '">' +
+                '<i class="ti ti-download"></i><span>Download</span>' +
+              '</button>'
+            : '') +
+          (d.mine
+            ? '<button class="st-db-solve-btn ' + (d.solved ? 'is-solved' : '') + '" data-act="dbToggleSolve" data-id="' + esc(d.id) + '">' +
+                '<i class="ti ' + (d.solved ? 'ti-rotate-2' : 'ti-check') + '"></i>' +
+                (d.solved ? 'Reopen doubt' : 'Mark solved') +
+              '</button>'
+            : '') +
+          '<span class="st-db-spacer"></span>' +
+          (!d.mine ? '<button class="st-db-icon-btn" data-act="dbReportOpen" data-type="doubt" data-did="' + esc(d.id) + '" aria-label="Report doubt"><i class="ti ti-flag"></i></button>' : '') +
+          (canDel ? '<button class="st-db-icon-btn danger" data-act="dbDelDoubt" data-id="' + esc(d.id) + '" aria-label="Delete doubt"><i class="ti ti-trash"></i></button>' : '') +
+        '</div>' +
+      '</div>';
+
+    $('dbCommentsHead').innerHTML = 'Answers <span class="st-db-num">' + state.comments.length + '</span>';
+
+    $('dbCommentsList').innerHTML = state.comments.length
+      ? state.comments.map(function (c) {
+          var cCanDel = c.mine || state.isModerator;
+          var canAccept = d.mine && !c.mine;
+          return (
+            '<div class="st-db-comment' + (c.isSolution ? ' is-solution' : '') + '">' +
+              (c.isSolution
+                ? '<div class="st-db-sol-banner"><i class="ti ti-award"></i><span>Accepted solution · +10 pts</span></div>'
+                : '') +
+              '<div class="st-db-card-top">' +
+                '<button type="button" class="st-db-user-tap" data-act="dbProfile" data-h="' + esc(c.authorHandle) + '">' +
+                  av(c.authorName, c.authorAvatarUrl) +
+                  '<span class="st-db-meta">' +
+                    '<span class="st-db-author">' + esc(c.authorName) + (c.mine ? ' (you)' : '') + '</span>' +
+                    '<span class="st-db-submeta">' + esc(fmtRel(c.createdAt)) + '</span>' +
+                  '</span>' +
+                '</button>' +
+                (canAccept
+                  ? '<button class="st-db-acc-btn' + (c.isSolution ? ' on' : '') + '" data-act="dbAcceptAns" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '">' +
+                      '<i class="ti ' + (c.isSolution ? 'ti-circle-check' : 'ti-check') + '"></i>' +
+                      (c.isSolution ? 'Accepted' : 'Accept') +
+                    '</button>'
+                  : '') +
+                (c.imageUrl ? '<button class="st-db-icon-btn" data-act="dbSendDm" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Download answer image to DM"><i class="ti ti-download"></i></button>' : '') +
+                (!c.mine ? '<button class="st-db-icon-btn" data-act="dbReportOpen" data-type="comment" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Report answer"><i class="ti ti-flag"></i></button>' : '') +
+                (cCanDel ? '<button class="st-db-icon-btn danger" data-act="dbDelComment" data-did="' + esc(d.id) + '" data-cid="' + esc(c.id) + '" aria-label="Delete answer"><i class="ti ti-trash"></i></button>' : '') +
+              '</div>' +
+              (c.text ? '<p class="st-db-comment-text">' + esc(c.text) + '</p>' : '') +
+              (c.imageUrl ? '<div class="st-db-fullimg is-comment" data-act="dbZoom" data-src="' + esc(c.imageUrl) + '"><img src="' + esc(c.imageUrl) + '" alt="Answer photo" loading="lazy"></div>' : '') +
+            '</div>'
+          );
+        }).join('')
+      : '<div class="st-db-empty">No answers yet. Share yours below</div>';
+  }
+
   function renderReplyPreview() {
     var box = $('dbReplyPreview');
     if (!box) return;
@@ -518,10 +762,41 @@
       if (state.activeDoubt && state.activeDoubt.id === id) {
         state.activeDoubt.solved = !!res.solved;
         state.activeDoubt.solvedAt = res.solvedAt || null;
-        renderDetail();
+        state.activeDoubt.acceptedCommentId = res.acceptedCommentId || null;
+        if (!res.solved) {
+          state.comments.forEach(function (c) { c.isSolution = false; });
+        }
+        state.detailSig = detailSignature(state.activeDoubt, state.comments);
+        paintDetailBody();
       }
       S.say(res.solved ? 'Marked as solved' : 'Reopened doubt', 'success');
     } catch (e) { S.say(S.err(e), 'error'); }
+  };
+
+  ACT.dbAcceptAns = async function (el) {
+    var did = el.getAttribute('data-did');
+    var cid = el.getAttribute('data-cid');
+    el.disabled = true;
+    try {
+      var res = await S.api('/doubts/' + encodeURIComponent(did) + '/comments/' + encodeURIComponent(cid) + '/accept', 'POST');
+      if (state.activeDoubt && state.activeDoubt.id === did) {
+        state.activeDoubt.solved = !!res.solved;
+        state.activeDoubt.acceptedCommentId = res.acceptedCommentId || null;
+        state.comments.forEach(function (c) {
+          c.isSolution = !!res.acceptedCommentId && c.id === res.acceptedCommentId;
+        });
+        state.detailSig = detailSignature(state.activeDoubt, state.comments);
+        paintDetailBody();
+      }
+      if (res.acceptedCommentId) {
+        S.say('Accepted solution · +' + (res.pointsAwarded || 10) + ' pts to ' + (res.solverName || 'solver'), 'success');
+      } else {
+        S.say('Solution unaccepted', 'info');
+      }
+    } catch (e) {
+      S.say(S.err(e), 'error');
+      el.disabled = false;
+    }
   };
 
   ACT.dbDelDoubt = function (el) {
@@ -554,9 +829,13 @@
       if (res && res.comment) state.comments.push(res.comment);
       if (state.activeDoubt) state.activeDoubt.commentCount = state.comments.length;
       state.composerImage = null;
-      renderDetail();
+      if (inp) inp.value = '';
+      renderReplyPreview();
+      state.detailSig = detailSignature(state.activeDoubt, state.comments);
+      paintDetailBody();
     } catch (e) {
       S.say(S.err(e), 'error');
+    } finally {
       el.disabled = false;
     }
   };
@@ -568,11 +847,69 @@
       try {
         await S.api('/doubts/' + encodeURIComponent(did) + '/comments/' + encodeURIComponent(cid), 'DELETE');
         state.comments = state.comments.filter(function (c) { return c.id !== cid; });
-        if (state.activeDoubt) state.activeDoubt.commentCount = state.comments.length;
-        renderDetail();
+        if (state.activeDoubt) {
+          if (state.activeDoubt.acceptedCommentId === cid) {
+            state.activeDoubt.acceptedCommentId = null;
+            state.activeDoubt.solved = false;
+          }
+          state.activeDoubt.commentCount = state.comments.length;
+        }
+        state.detailSig = detailSignature(state.activeDoubt, state.comments);
+        paintDetailBody();
       } catch (e) { S.say(S.err(e), 'error'); }
     });
   };
+
+  // ═════════════════════════ SOLVER RANK BOARD ═════════════════════════
+  async function loadRankings() {
+    var feed = $('dbFeed');
+    if (!feed) return;
+    feed.innerHTML = '<div class="st-db-empty">Loading rankings</div>';
+    try {
+      var d = await S.api('/doubts/leaderboard');
+      if (!$('dbFeed') || state.filter !== 'rankings') return;
+      var me = d.me || { rank: null, name: 'You', points: 0, solvedCount: 0, followerCount: 0, followingCount: 0 };
+      var items = d.items || [];
+      var html =
+        '<div class="st-db-rank-me">' +
+          av(me.name, me.avatarUrl, 'lg') +
+          '<div class="st-db-meta">' +
+            '<span class="st-db-author">' + esc(me.name) + '</span>' +
+            '<span class="st-db-submeta">' +
+              (me.rank ? 'Rank #' + me.rank : 'Unranked') +
+              ' · <span class="st-db-num">' + me.solvedCount + '</span> solved' +
+              ' · <span class="st-db-num">' + (me.followerCount || 0) + '</span> followers' +
+            '</span>' +
+          '</div>' +
+          '<div class="st-db-pts"><b class="st-db-num">' + me.points + '</b><small>pts</small></div>' +
+        '</div>' +
+        '<div class="st-db-submeta" style="margin:2px 0 8px">Earn +' + (d.pointsPerSolve || 10) + ' pts whenever a doubt author accepts your answer</div>';
+
+      if (!items.length) {
+        html += '<div class="st-db-empty">No solved rankings yet. Answer a doubt to top the board</div>';
+      } else {
+        html += '<div class="st-db-list">' + items.map(function (u) {
+          return (
+            '<div class="st-db-rank-row' + (u.mine ? ' me' : '') + '">' +
+              '<span class="st-db-rnum st-db-num' + (u.rank <= 3 ? ' top' : '') + '">#' + u.rank + '</span>' +
+              '<button type="button" class="st-db-user-tap" data-act="dbProfile" data-h="' + esc(u.handle) + '">' +
+                av(u.name, u.avatarUrl) +
+                '<span class="st-db-meta">' +
+                  '<span class="st-db-author">' + esc(u.name) + (u.mine ? ' (you)' : '') + '</span>' +
+                  '<span class="st-db-submeta"><span class="st-db-num">' + u.solvedCount + '</span> doubt' + (u.solvedCount === 1 ? '' : 's') + ' solved</span>' +
+                '</span>' +
+              '</button>' +
+              followBtnHtml(u.handle, u.following, u.mine) +
+              '<div class="st-db-pts"><b class="st-db-num">' + u.points + '</b><small>pts</small></div>' +
+            '</div>'
+          );
+        }).join('') + '</div>';
+      }
+      feed.innerHTML = html;
+    } catch (e) {
+      if (feed) feed.innerHTML = '<div class="st-db-empty">' + esc(S.err(e)) + '</div>';
+    }
+  }
 
   // ═════════════════════════ REPORT SHEET ═════════════════════════
   var reportTarget = null;

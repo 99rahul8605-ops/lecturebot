@@ -25,6 +25,13 @@ const StudyProfile = getModel("StudyProfile", new Schema({
   anonymous: { type: Boolean, default: false },   // hide name in Global Room
   doubtSuspendedUntil: { type: Date, default: null },
   doubtSuspendReason: { type: String, default: "", maxlength: 200 },
+  avatarFileId: { type: String, default: "", maxlength: 200 },
+  avatarCheckedAt: { type: Date, default: null },
+  doubtHandle: { type: String, default: "", index: true },
+  doubtPoints: { type: Number, default: 0, min: 0 },
+  doubtsSolvedCount: { type: Number, default: 0, min: 0 },
+  followerCount: { type: Number, default: 0, min: 0 },
+  followingCount: { type: Number, default: 0, min: 0 },
   pomodoro: {
     focus: { type: Number, default: 25, min: 1, max: 180 },
     shortBreak: { type: Number, default: 5, min: 1, max: 60 },

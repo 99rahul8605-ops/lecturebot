@@ -11,7 +11,7 @@ const express = require("express");
 const mongoose = require("mongoose");
 const security = require("../security");
 const { StudyProfile } = require("../models/Study");
-const { StudyDoubt, StudyDoubtComment, StudyDoubtReport } = require("../models/StudyDoubt");
+const { StudyDoubt, StudyDoubtComment, StudyDoubtReport, StudyDoubtFollow } = require("../models/StudyDoubt");
 const {
   sanitizeImageBuffer,
   signMediaToken,
@@ -26,8 +26,11 @@ const router = express.Router();
 const MAX_DOUBTS_PER_DAY = 6;
 const MAX_COMMENTS_PER_DAY = 25;
 const MAX_UPLOADS_PER_DAY = 10;
+const MAX_FOLLOWING = 500;
 const DOUBT_COOLDOWN_MS = 15 * 1000;
 const COMMENT_COOLDOWN_MS = 5 * 1000;
+const SOLVE_POINTS = 10;
+const AVATAR_TTL_MS = 24 * 60 * 60 * 1000;
 const VALID_REPORT_REASONS = new Set(["spam", "abuse", "inappropriate", "offtopic", "other"]);
 
 const IST_DAY_FMT = new Intl.DateTimeFormat("en-CA", {
@@ -125,9 +128,10 @@ async function ensureWriteAllowed(req, res) {
     bad(res, "Your account is banned from using this app.", 403);
     return null;
   }
+  const myHandle = security.memberHandle("doubts", req.uid);
   const prof = await StudyProfile.findOneAndUpdate(
     { userId: req.uid },
-    { $setOnInsert: { userId: req.uid }, $set: { name: req.tgName } },
+    { $setOnInsert: { userId: req.uid }, $set: { name: req.tgName, doubtHandle: myHandle } },
     { upsert: true, new: true }
   ).lean();
 
@@ -142,7 +146,170 @@ async function ensureWriteAllowed(req, res) {
     bad(res, `Doubt posting is suspended until ${until}${prof.doubtSuspendReason ? ` (${prof.doubtSuspendReason})` : ""}.`, 403);
     return null;
   }
+  if (!prof.avatarCheckedAt || Date.now() - new Date(prof.avatarCheckedAt).getTime() > AVATAR_TTL_MS) {
+    scheduleAvatarRefresh(req.uid);
+  }
   return prof;
+}
+
+// ── Profile Avatars & Solver Points ─────────────────────────────────────────
+const _avatarSyncInFlight = new Set();
+
+function scheduleAvatarRefresh(uid) {
+  const s = String(uid || "");
+  if (!_bot || typeof _bot.getUserProfilePhotos !== "function" || !/^\d+$/.test(s) || _avatarSyncInFlight.has(s)) return;
+  _avatarSyncInFlight.add(s);
+  Promise.resolve()
+    .then(() => _bot.getUserProfilePhotos(Number(s), { limit: 1 }))
+    .then((res) => {
+      const firstSet = res && Array.isArray(res.photos) && res.photos[0];
+      const pick = Array.isArray(firstSet) && firstSet.length ? firstSet[0] : null;
+      const fileId = pick && pick.file_id ? String(pick.file_id) : "";
+      return StudyProfile.updateOne(
+        { userId: s },
+        { $set: { avatarFileId: fileId, avatarCheckedAt: new Date() } }
+      );
+    })
+    .catch(() => StudyProfile.updateOne({ userId: s }, { $set: { avatarCheckedAt: new Date() } }).catch(() => {}))
+    .finally(() => { _avatarSyncInFlight.delete(s); });
+}
+
+async function loadAvatarMap(userIds) {
+  const uniq = [...new Set((userIds || []).map((x) => String(x || "")).filter(Boolean))];
+  const map = new Map();
+  if (!uniq.length) return map;
+  const rows = await StudyProfile.find({ userId: { $in: uniq } })
+    .select("userId avatarFileId avatarCheckedAt doubtHandle")
+    .lean();
+  const byId = new Map(rows.map((r) => [String(r.userId), r]));
+  const now = Date.now();
+  for (const uid of uniq) {
+    const r = byId.get(uid);
+    if (r && r.avatarFileId) map.set(uid, mediaUrlFor({ fileId: r.avatarFileId }));
+    if (r && !r.doubtHandle) {
+      StudyProfile.updateOne({ userId: uid }, { $set: { doubtHandle: security.memberHandle("doubts", uid) } }).catch(() => {});
+    }
+    if (!r || !r.avatarCheckedAt || now - new Date(r.avatarCheckedAt).getTime() > AVATAR_TTL_MS) {
+      scheduleAvatarRefresh(uid);
+    }
+  }
+  return map;
+}
+
+async function loadFollowingSet(viewerUid, candidateAuthorIds) {
+  const targets = [...new Set((candidateAuthorIds || []).map((x) => String(x || "")).filter((id) => id && id !== String(viewerUid)))];
+  const set = new Set();
+  if (!targets.length) return set;
+  const rows = await StudyDoubtFollow.find({ followerId: String(viewerUid), targetId: { $in: targets } })
+    .select("targetId")
+    .lean();
+  for (const r of rows) set.add(String(r.targetId));
+  return set;
+}
+
+const followRateLimiter = security.rateLimit({
+  name: "doubt-follow",
+  windowMs: 60 * 1000,
+  max: 30,
+  message: "Too many follow requests. Please wait a minute.",
+});
+
+const dmRateLimiter = security.rateLimit({
+  name: "doubt-dm",
+  windowMs: 60 * 1000,
+  max: 12,
+  message: "Too many DM downloads. Please wait a minute.",
+});
+
+async function resolveUserByHandle(handle) {
+  const h = String(handle || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{16}$/.test(h)) return null;
+  let prof = await StudyProfile.findOne({ doubtHandle: h }).lean();
+  if (prof) return prof;
+  // Backfill fallback for older profiles that haven't logged in since doubtHandle was added
+  const recentDoubt = await StudyDoubt.findOne({ deleted: false }).sort({ createdAt: -1 }).select("authorId").lean();
+  if (recentDoubt && security.memberHandle("doubts", recentDoubt.authorId) === h) {
+    prof = await StudyProfile.findOneAndUpdate(
+      { userId: String(recentDoubt.authorId) },
+      { $setOnInsert: { userId: String(recentDoubt.authorId) }, $set: { doubtHandle: h } },
+      { upsert: true, new: true }
+    ).lean();
+    return prof;
+  }
+  return null;
+}
+
+async function toggleFollowUser(followerId, targetId) {
+  const fId = String(followerId || "");
+  const tId = String(targetId || "");
+  if (!fId || !tId) throw Object.assign(new Error("Invalid user"), { status: 400 });
+  if (fId === tId) throw Object.assign(new Error("You cannot follow yourself"), { status: 400 });
+
+  const existing = await StudyDoubtFollow.findOne({ followerId: fId, targetId: tId }).lean();
+  let following = false;
+  if (existing) {
+    const del = await StudyDoubtFollow.deleteOne({ _id: existing._id });
+    if (del && del.deletedCount > 0) {
+      await Promise.all([
+        StudyProfile.updateOne({ userId: tId, followerCount: { $gt: 0 } }, { $inc: { followerCount: -1 } }),
+        StudyProfile.updateOne({ userId: fId, followingCount: { $gt: 0 } }, { $inc: { followingCount: -1 } }),
+      ]);
+    }
+    following = false;
+  } else {
+    const count = await StudyDoubtFollow.countDocuments({ followerId: fId });
+    if (count >= MAX_FOLLOWING) {
+      throw Object.assign(new Error(`Following limit (${MAX_FOLLOWING}) reached`), { status: 400 });
+    }
+    try {
+      await StudyDoubtFollow.create({ followerId: fId, targetId: tId });
+      await Promise.all([
+        StudyProfile.updateOne({ userId: tId }, { $setOnInsert: { userId: tId }, $inc: { followerCount: 1 } }, { upsert: true }),
+        StudyProfile.updateOne({ userId: fId }, { $setOnInsert: { userId: fId }, $inc: { followingCount: 1 } }, { upsert: true }),
+      ]);
+    } catch (err) {
+      if (!err || err.code !== 11000) throw err;
+    }
+    following = true;
+  }
+  const targetProf = await StudyProfile.findOne({ userId: tId }).select("followerCount").lean();
+  return { following, followerCount: Number((targetProf && targetProf.followerCount) || 0) };
+}
+
+async function adjustSolverPoints(userId, pointsDelta, solvedDelta) {
+  if (!userId || (!pointsDelta && !solvedDelta)) return;
+  const prof = await StudyProfile.findOneAndUpdate(
+    { userId: String(userId) },
+    {
+      $setOnInsert: { userId: String(userId) },
+      $inc: { doubtPoints: pointsDelta, doubtsSolvedCount: solvedDelta },
+    },
+    { upsert: true, new: true }
+  );
+  if (prof && (prof.doubtPoints < 0 || prof.doubtsSolvedCount < 0)) {
+    await StudyProfile.updateOne(
+      { _id: prof._id },
+      {
+        $set: {
+          doubtPoints: Math.max(0, prof.doubtPoints || 0),
+          doubtsSolvedCount: Math.max(0, prof.doubtsSolvedCount || 0),
+        },
+      }
+    );
+  }
+}
+
+async function revokeDoubtSolutionReward(doubt) {
+  if (!doubt) return;
+  const prevUid = doubt.rewardedUserId ? String(doubt.rewardedUserId) : "";
+  if (prevUid) {
+    await adjustSolverPoints(prevUid, -SOLVE_POINTS, -1);
+    doubt.rewardedUserId = "";
+  }
+  if (doubt.acceptedCommentId) {
+    doubt.acceptedCommentId = null;
+    await StudyDoubtComment.updateMany({ doubtId: doubt._id, isSolution: true }, { $set: { isSolution: false } });
+  }
 }
 
 const uploadRateLimiter = security.rateLimit({
@@ -165,14 +332,17 @@ async function deleteChannelPhoto(img) {
   } catch (_) {}
 }
 
-function doubtView(d, viewerUid, isMod) {
+function doubtView(d, viewerUid, isMod, avatarMap, followingSet) {
   const likes = Array.isArray(d.likes) ? d.likes : [];
+  const authorStr = String(d.authorId);
   return {
     id: String(d._id),
     authorName: d.authorName || "Student",
     authorHandle: security.memberHandle("doubts", d.authorId),
-    mine: String(d.authorId) === String(viewerUid),
-    ...(isMod ? { authorId: String(d.authorId) } : {}),
+    authorAvatarUrl: avatarMap ? avatarMap.get(authorStr) || null : null,
+    following: followingSet ? followingSet.has(authorStr) : false,
+    mine: authorStr === String(viewerUid),
+    ...(isMod ? { authorId: authorStr } : {}),
     subject: d.subject || "General",
     title: d.title || "",
     body: d.body || "",
@@ -182,20 +352,25 @@ function doubtView(d, viewerUid, isMod) {
     commentCount: Number(d.commentCount || 0),
     solved: !!d.solved,
     solvedAt: d.solvedAt || null,
+    acceptedCommentId: d.acceptedCommentId ? String(d.acceptedCommentId) : null,
     createdAt: d.createdAt,
   };
 }
 
-function commentView(c, viewerUid, isMod) {
+function commentView(c, viewerUid, isMod, avatarMap, followingSet) {
+  const authorStr = String(c.authorId);
   return {
     id: String(c._id),
     doubtId: String(c.doubtId),
     authorName: c.authorName || "Student",
     authorHandle: security.memberHandle("doubts", c.authorId),
-    mine: String(c.authorId) === String(viewerUid),
-    ...(isMod ? { authorId: String(c.authorId) } : {}),
+    authorAvatarUrl: avatarMap ? avatarMap.get(authorStr) || null : null,
+    following: followingSet ? followingSet.has(authorStr) : false,
+    mine: authorStr === String(viewerUid),
+    ...(isMod ? { authorId: authorStr } : {}),
     text: c.text || "",
     imageUrl: mediaUrlFor(c.image),
+    isSolution: !!c.isSolution,
     createdAt: c.createdAt,
   };
 }
@@ -225,6 +400,7 @@ async function applyModerationAction({ reportId, action, actorId, actorName }) {
     if (report.targetType === "doubt") {
       const doubt = await StudyDoubt.findById(report.doubtId);
       if (doubt && !doubt.deleted) {
+        await revokeDoubtSolutionReward(doubt);
         doubt.deleted = true;
         doubt.deletedBy = String(actorId);
         await doubt.save();
@@ -239,6 +415,16 @@ async function applyModerationAction({ reportId, action, actorId, actorName }) {
     } else if (report.targetType === "comment" && isId(report.commentId)) {
       const comment = await StudyDoubtComment.findById(report.commentId);
       if (comment && !comment.deleted) {
+        if (comment.isSolution) {
+          const parentDoubt = await StudyDoubt.findById(comment.doubtId);
+          if (parentDoubt && String(parentDoubt.acceptedCommentId || "") === String(comment._id)) {
+            await revokeDoubtSolutionReward(parentDoubt);
+            parentDoubt.solved = false;
+            parentDoubt.solvedAt = null;
+            await parentDoubt.save();
+          }
+          comment.isSolution = false;
+        }
         comment.deleted = true;
         comment.deletedBy = String(actorId);
         await comment.save();
@@ -488,6 +674,23 @@ router.get("/", auth, wrap(async (req, res) => {
   if (filter === "open") query.solved = false;
   else if (filter === "solved") query.solved = true;
   else if (filter === "mine") query.authorId = req.uid;
+  else if (filter === "following") {
+    const follows = await StudyDoubtFollow.find({ followerId: req.uid }).select("targetId").lean();
+    const targetIds = follows.map((f) => String(f.targetId));
+    if (!targetIds.length) {
+      return res.json({
+        items: [],
+        hasMore: false,
+        isModerator: mod,
+        openReportCount: mod ? await StudyDoubtReport.countDocuments({ status: "open" }) : 0,
+        suspendedUntil: null,
+        suspendReason: "",
+        imageUploadsEnabled: !!(_bot && _hooks.storageChannelId),
+        myQuota: { doubtsToday: 0, maxDoubts: MAX_DOUBTS_PER_DAY, uploadsToday: getUploadCountToday(req.uid), maxUploads: MAX_UPLOADS_PER_DAY },
+      });
+    }
+    query.authorId = { $in: targetIds };
+  }
   if (subject && subject.toLowerCase() !== "all") query.subject = subject;
   if (q) {
     const rx = new RegExp(escRegex(q), "i");
@@ -503,8 +706,14 @@ router.get("/", auth, wrap(async (req, res) => {
     mod ? StudyDoubtReport.countDocuments({ status: "open" }) : Promise.resolve(0),
   ]);
 
+  const pageRows = rows.slice(0, 20);
+  const authorIds = pageRows.map((d) => d.authorId);
+  const [avatarMap, followingSet] = await Promise.all([
+    loadAvatarMap(authorIds),
+    loadFollowingSet(req.uid, authorIds),
+  ]);
   const hasMore = rows.length > 20;
-  const items = rows.slice(0, 20).map((d) => doubtView(d, req.uid, mod));
+  const items = pageRows.map((d) => doubtView(d, req.uid, mod, avatarMap, followingSet));
   const suspendedUntil =
     prof && prof.doubtSuspendedUntil && new Date(prof.doubtSuspendedUntil).getTime() > Date.now()
       ? prof.doubtSuspendedUntil
@@ -565,7 +774,102 @@ router.post("/", auth, wrap(async (req, res) => {
     image,
   });
 
-  res.status(201).json({ doubt: doubtView(created.toObject(), req.uid, isModUser(req.uid)) });
+  const avatarMap = await loadAvatarMap([req.uid]);
+  res.status(201).json({ doubt: doubtView(created.toObject(), req.uid, isModUser(req.uid), avatarMap) });
+}));
+
+// Solver Rank Board (placed BEFORE /:id)
+router.get("/leaderboard", auth, wrap(async (req, res) => {
+  const [topRows, myProf] = await Promise.all([
+    StudyProfile.find({ doubtPoints: { $gt: 0 } })
+      .sort({ doubtPoints: -1, doubtsSolvedCount: -1, updatedAt: 1 })
+      .limit(25)
+      .select("userId name avatarFileId doubtPoints doubtsSolvedCount")
+      .lean(),
+    StudyProfile.findOneAndUpdate(
+      { userId: req.uid },
+      { $setOnInsert: { userId: req.uid }, $set: { name: req.tgName } },
+      { upsert: true, new: true }
+    ).lean(),
+  ]);
+
+  const allUserIds = topRows.map((r) => r.userId).concat([req.uid]);
+  const [avatarMap, followingSet] = await Promise.all([
+    loadAvatarMap(allUserIds),
+    loadFollowingSet(req.uid, topRows.map((r) => r.userId)),
+  ]);
+  const items = topRows.map((r, i) => ({
+    rank: i + 1,
+    handle: security.memberHandle("doubts", r.userId),
+    name: r.name || "Student",
+    avatarUrl: avatarMap.get(String(r.userId)) || null,
+    points: Number(r.doubtPoints || 0),
+    solvedCount: Number(r.doubtsSolvedCount || 0),
+    following: followingSet.has(String(r.userId)),
+    mine: String(r.userId) === req.uid,
+  }));
+
+  const myPts = Number((myProf && myProf.doubtPoints) || 0);
+  const mySolved = Number((myProf && myProf.doubtsSolvedCount) || 0);
+  let myRank = null;
+  if (myPts > 0) {
+    const ahead = await StudyProfile.countDocuments({
+      $or: [
+        { doubtPoints: { $gt: myPts } },
+        { doubtPoints: myPts, doubtsSolvedCount: { $gt: mySolved } },
+      ],
+    });
+    myRank = ahead + 1;
+  }
+
+  res.json({
+    pointsPerSolve: SOLVE_POINTS,
+    items,
+    me: {
+      rank: myRank,
+      handle: security.memberHandle("doubts", req.uid),
+      name: (myProf && myProf.name) || req.tgName,
+      avatarUrl: avatarMap.get(req.uid) || null,
+      points: myPts,
+      solvedCount: mySolved,
+      followerCount: Number((myProf && myProf.followerCount) || 0),
+      followingCount: Number((myProf && myProf.followingCount) || 0),
+    },
+  });
+}));
+
+// Student mini profile (by opaque handle — never exposes raw Telegram ID)
+router.get("/users/:handle", auth, wrap(async (req, res) => {
+  const target = await resolveUserByHandle(req.params.handle);
+  if (!target) return bad(res, "Student profile not found", 404);
+  const tid = String(target.userId);
+  const [avatarMap, followingSet, recent] = await Promise.all([
+    loadAvatarMap([tid]),
+    loadFollowingSet(req.uid, [tid]),
+    StudyDoubt.find({ authorId: tid, deleted: false }).sort({ createdAt: -1 }).limit(5).lean(),
+  ]);
+  res.json({
+    handle: target.doubtHandle || security.memberHandle("doubts", tid),
+    name: target.name || "Student",
+    avatarUrl: avatarMap.get(tid) || null,
+    points: Number(target.doubtPoints || 0),
+    solvedCount: Number(target.doubtsSolvedCount || 0),
+    followerCount: Number(target.followerCount || 0),
+    followingCount: Number(target.followingCount || 0),
+    following: followingSet.has(tid),
+    mine: tid === req.uid,
+    recentDoubts: recent.map((d) => doubtView(d, req.uid, isModUser(req.uid), avatarMap, followingSet)),
+  });
+}));
+
+// Follow / Unfollow toggle
+router.post("/users/:handle/follow", auth, followRateLimiter, wrap(async (req, res) => {
+  const prof = await ensureWriteAllowed(req, res);
+  if (!prof) return;
+  const target = await resolveUserByHandle(req.params.handle);
+  if (!target) return bad(res, "Student profile not found", 404);
+  const result = await toggleFollowUser(req.uid, target.userId);
+  res.json(result);
 }));
 
 // Admin moderation queue (placed BEFORE /:id so "admin" is never treated as an id)
@@ -682,10 +986,54 @@ router.get("/:id", auth, wrap(async (req, res) => {
     .limit(100)
     .lean();
 
+  const allAuthors = [doubt.authorId].concat(comments.map((c) => c.authorId));
+  const [avatarMap, followingSet] = await Promise.all([
+    loadAvatarMap(allAuthors),
+    loadFollowingSet(req.uid, allAuthors),
+  ]);
   res.json({
-    doubt: doubtView(doubt, req.uid, mod),
-    comments: comments.map((c) => commentView(c, req.uid, mod)),
+    doubt: doubtView(doubt, req.uid, mod, avatarMap, followingSet),
+    comments: comments.map((c) => commentView(c, req.uid, mod, avatarMap, followingSet)),
   });
+}));
+
+// Deliver doubt or answer photo to the requesting user's Telegram DM with caption
+router.post("/:id/send-dm", auth, dmRateLimiter, wrap(async (req, res) => {
+  if (!isId(req.params.id)) return bad(res, "Invalid doubt id");
+  if (_hooks.isBanned(req.uid)) return bad(res, "Account banned", 403);
+  if (!_bot || typeof _bot.sendPhoto !== "function") return bad(res, "Bot delivery is unavailable", 503);
+
+  const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false }).lean();
+  if (!doubt) return bad(res, "Doubt not found", 404);
+
+  const commentId = req.body && req.body.commentId ? String(req.body.commentId) : "";
+  let fileId = "";
+  let caption = "";
+
+  if (commentId) {
+    if (!isId(commentId)) return bad(res, "Invalid comment id");
+    const comment = await StudyDoubtComment.findOne({ _id: commentId, doubtId: doubt._id, deleted: false }).lean();
+    if (!comment || !comment.image || !comment.image.fileId) return bad(res, "No image found on this answer", 404);
+    fileId = comment.image.fileId;
+    const bodySnippet = comment.text ? `\n\n${escHtml(comment.text.slice(0, 600))}` : "";
+    caption = `💡 <b>Answer to:</b> ${escHtml(doubt.title)}\nBy ${escHtml(comment.authorName || "Student")} · ${escHtml(doubt.subject || "General")}${bodySnippet}`.slice(0, 1020);
+  } else {
+    if (!doubt.image || !doubt.image.fileId) return bad(res, "No image found on this post", 404);
+    fileId = doubt.image.fileId;
+    const bodySnippet = doubt.body ? `\n\n${escHtml(doubt.body.slice(0, 600))}` : "";
+    caption = `📚 <b>${escHtml(doubt.title)}</b>\nSubject: ${escHtml(doubt.subject || "General")} · By ${escHtml(doubt.authorName || "Student")}${bodySnippet}`.slice(0, 1020);
+  }
+
+  try {
+    await _bot.sendPhoto(Number(req.uid), fileId, { caption, parse_mode: "HTML" });
+    res.json({ ok: true, message: "Post delivered to your DM" });
+  } catch (err) {
+    const msg = String((err && err.message) || "");
+    if (/403|blocked|initiate|chat not found/i.test(msg)) {
+      return bad(res, "Open the bot chat and press Start first, then tap Download again.", 400);
+    }
+    return bad(res, "Could not deliver photo to your DM right now.", 502);
+  }
 }));
 
 // Like / Unlike toggle
@@ -728,8 +1076,54 @@ router.post("/:id/solve", auth, wrap(async (req, res) => {
 
   doubt.solved = !doubt.solved;
   doubt.solvedAt = doubt.solved ? new Date() : null;
+  if (!doubt.solved) await revokeDoubtSolutionReward(doubt);
   await doubt.save();
-  res.json({ solved: doubt.solved, solvedAt: doubt.solvedAt });
+  res.json({
+    solved: doubt.solved,
+    solvedAt: doubt.solvedAt,
+    acceptedCommentId: doubt.acceptedCommentId ? String(doubt.acceptedCommentId) : null,
+  });
+}));
+
+// Accept (or un-accept) an answer as the solution & award solver points (author only)
+router.post("/:id/comments/:cid/accept", auth, wrap(async (req, res) => {
+  if (!isId(req.params.id) || !isId(req.params.cid)) return bad(res, "Invalid id");
+  const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
+  if (!doubt) return bad(res, "Doubt not found", 404);
+  if (String(doubt.authorId) !== req.uid) return bad(res, "Only the doubt author can accept a solution", 403);
+
+  const comment = await StudyDoubtComment.findOne({ _id: req.params.cid, doubtId: doubt._id, deleted: false });
+  if (!comment) return bad(res, "Answer not found", 404);
+  if (String(comment.authorId) === req.uid) return bad(res, "You cannot accept your own answer for points");
+
+  const alreadyAccepted = String(doubt.acceptedCommentId || "") === String(comment._id);
+  if (alreadyAccepted) {
+    await revokeDoubtSolutionReward(doubt);
+    doubt.solved = false;
+    doubt.solvedAt = null;
+    await doubt.save();
+    return res.json({ solved: false, acceptedCommentId: null, pointsAwarded: 0 });
+  }
+
+  // Revoke previous solver's reward if switching accepted answer on the same doubt
+  await revokeDoubtSolutionReward(doubt);
+
+  comment.isSolution = true;
+  await comment.save();
+
+  doubt.acceptedCommentId = comment._id;
+  doubt.rewardedUserId = String(comment.authorId);
+  doubt.solved = true;
+  doubt.solvedAt = new Date();
+  await doubt.save();
+
+  await adjustSolverPoints(comment.authorId, SOLVE_POINTS, 1);
+  res.json({
+    solved: true,
+    acceptedCommentId: String(comment._id),
+    pointsAwarded: SOLVE_POINTS,
+    solverName: comment.authorName || "Student",
+  });
 }));
 
 // Delete doubt (author or moderator)
@@ -741,6 +1135,7 @@ router.delete("/:id", auth, wrap(async (req, res) => {
   const mod = isModUser(req.uid);
   if (String(doubt.authorId) !== req.uid && !mod) return bad(res, "Not allowed", 403);
 
+  await revokeDoubtSolutionReward(doubt);
   doubt.deleted = true;
   doubt.deletedBy = req.uid;
   await doubt.save();
@@ -797,7 +1192,8 @@ router.post("/:id/comments", auth, wrap(async (req, res) => {
   });
   await StudyDoubt.updateOne({ _id: doubt._id }, { $inc: { commentCount: 1 } });
 
-  res.status(201).json({ comment: commentView(created.toObject(), req.uid, isModUser(req.uid)) });
+  const avatarMap = await loadAvatarMap([req.uid]);
+  res.status(201).json({ comment: commentView(created.toObject(), req.uid, isModUser(req.uid), avatarMap) });
 }));
 
 // Delete comment (author or moderator)
@@ -809,6 +1205,16 @@ router.delete("/:id/comments/:cid", auth, wrap(async (req, res) => {
   const mod = isModUser(req.uid);
   if (String(comment.authorId) !== req.uid && !mod) return bad(res, "Not allowed", 403);
 
+  if (comment.isSolution) {
+    const parentDoubt = await StudyDoubt.findById(comment.doubtId);
+    if (parentDoubt && String(parentDoubt.acceptedCommentId || "") === String(comment._id)) {
+      await revokeDoubtSolutionReward(parentDoubt);
+      parentDoubt.solved = false;
+      parentDoubt.solvedAt = null;
+      await parentDoubt.save();
+    }
+    comment.isSolution = false;
+  }
   comment.deleted = true;
   comment.deletedBy = req.uid;
   await comment.save();
@@ -826,4 +1232,4 @@ module.exports = router;
 module.exports.setBot = setBot;
 module.exports.setDoubtHooks = setDoubtHooks;
 module.exports.handleReportCallback = handleReportCallback;
-module.exports._test = { applyModerationAction, cleanInput, istDayKey };
+module.exports._test = { applyModerationAction, cleanInput, istDayKey, adjustSolverPoints, revokeDoubtSolutionReward, toggleFollowUser, SOLVE_POINTS };

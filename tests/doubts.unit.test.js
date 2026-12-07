@@ -103,4 +103,76 @@ describe("Doubt Community — Moderation & Input Hardening", () => {
       StudyDoubtReport.findById = origFindById;
     }
   });
+
+  it("clamps solver points at zero and revokes points when un-solving", async () => {
+    const doubtsRouter = require("../routes/doubts");
+    const { StudyProfile } = require("../models/Study");
+    const { StudyDoubtComment } = require("../models/StudyDoubt");
+    const origFindOneAndUpdate = StudyProfile.findOneAndUpdate;
+    const origUpdateOne = StudyProfile.updateOne;
+    const origCommentUpdateMany = StudyDoubtComment.updateMany;
+
+    const updates = [];
+    StudyProfile.findOneAndUpdate = async (filter, update) => {
+      updates.push({ filter, inc: update.$inc });
+      return { _id: "p1", doubtPoints: -10, doubtsSolvedCount: -1 };
+    };
+    let clampedTo = null;
+    StudyProfile.updateOne = async (_f, update) => { clampedTo = update.$set; };
+    StudyDoubtComment.updateMany = async () => ({ modifiedCount: 1 });
+
+    try {
+      const doubt = { _id: "d1", rewardedUserId: "solver_1", acceptedCommentId: "c1" };
+      await doubtsRouter._test.revokeDoubtSolutionReward(doubt);
+      assert.equal(doubt.rewardedUserId, "");
+      assert.equal(doubt.acceptedCommentId, null);
+      assert.deepEqual(updates[0].inc, { doubtPoints: -10, doubtsSolvedCount: -1 });
+      assert.deepEqual(clampedTo, { doubtPoints: 0, doubtsSolvedCount: 0 });
+    } finally {
+      StudyProfile.findOneAndUpdate = origFindOneAndUpdate;
+      StudyProfile.updateOne = origUpdateOne;
+      StudyDoubtComment.updateMany = origCommentUpdateMany;
+    }
+  });
+
+  it("blocks self-follow and toggles follow/unfollow cleanly", async () => {
+    const doubtsRouter = require("../routes/doubts");
+    const { StudyDoubtFollow } = require("../models/StudyDoubt");
+    const { StudyProfile } = require("../models/Study");
+
+    await assert.rejects(
+      () => doubtsRouter._test.toggleFollowUser("101", "101"),
+      (e) => e.status === 400
+    );
+
+    const origFindOne = StudyDoubtFollow.findOne;
+    const origCount = StudyDoubtFollow.countDocuments;
+    const origCreate = StudyDoubtFollow.create;
+    const origDeleteOne = StudyDoubtFollow.deleteOne;
+    const origProfUpdate = StudyProfile.updateOne;
+    const origProfFindOne = StudyProfile.findOne;
+
+    let stored = null;
+    let followers = 0;
+    StudyDoubtFollow.findOne = async () => stored;
+    StudyDoubtFollow.countDocuments = async () => 0;
+    StudyDoubtFollow.create = async (doc) => { stored = { _id: "f1", ...doc }; followers++; return stored; };
+    StudyDoubtFollow.deleteOne = async () => { stored = null; followers = Math.max(0, followers - 1); return { deletedCount: 1 }; };
+    StudyProfile.updateOne = async () => ({});
+    StudyProfile.findOne = () => ({ select: () => ({ lean: async () => ({ followerCount: followers }) }) });
+
+    try {
+      const r1 = await doubtsRouter._test.toggleFollowUser("101", "202");
+      assert.deepEqual(r1, { following: true, followerCount: 1 });
+      const r2 = await doubtsRouter._test.toggleFollowUser("101", "202");
+      assert.deepEqual(r2, { following: false, followerCount: 0 });
+    } finally {
+      StudyDoubtFollow.findOne = origFindOne;
+      StudyDoubtFollow.countDocuments = origCount;
+      StudyDoubtFollow.create = origCreate;
+      StudyDoubtFollow.deleteOne = origDeleteOne;
+      StudyProfile.updateOne = origProfUpdate;
+      StudyProfile.findOne = origProfFindOne;
+    }
+  });
 });

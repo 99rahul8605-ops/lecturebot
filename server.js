@@ -1790,8 +1790,16 @@ app.get("/mn-sdk.js", async (req, res) => {
   }
 });
 
-app.use(express.static(path.join(__dirname, "public")));
-app.get("*", (req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
+const noCacheStatic = (res, filePath) => {
+  if (/\.(html|js|css)$/i.test(filePath)) {
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  }
+};
+app.use(express.static(path.join(__dirname, "public"), { setHeaders: noCacheStatic }));
+app.get("*", (req, res) => {
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
 
 // ── Bulk sessions ─────────────────────────────────────────────────────────────
