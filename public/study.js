@@ -52,7 +52,7 @@
   // ═════════════════════════════════════════════════════════════════════════
   // SHELL
   // ═════════════════════════════════════════════════════════════════════════
-  var TABS = [['timer', 'Timer', 'ti-clock'], ['plan', 'Plan', 'ti-checklist'], ['groups', 'Groups', 'ti-users'], ['doubts', 'Doubts', 'ti-help-circle'], ['stats', 'Stats', 'ti-chart-bar']];
+  var TABS = [['timer', 'Timer', 'ti-clock'], ['plan', 'Plan', 'ti-checklist'], ['groups', 'Groups', 'ti-users'], ['doubts', 'Community', 'ti-messages'], ['stats', 'Stats', 'ti-chart-bar']];
 
   function shell() {
     var root = $('page-study');

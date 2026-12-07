@@ -154,7 +154,7 @@ describe("Doubt Community — Moderation & Input Hardening", () => {
 
     let stored = null;
     let followers = 0;
-    StudyDoubtFollow.findOne = async () => stored;
+    StudyDoubtFollow.findOne = () => ({ lean: async () => stored });
     StudyDoubtFollow.countDocuments = async () => 0;
     StudyDoubtFollow.create = async (doc) => { stored = { _id: "f1", ...doc }; followers++; return stored; };
     StudyDoubtFollow.deleteOne = async () => { stored = null; followers = Math.max(0, followers - 1); return { deletedCount: 1 }; };
@@ -174,5 +174,54 @@ describe("Doubt Community — Moderation & Input Hardening", () => {
       StudyProfile.updateOne = origProfUpdate;
       StudyProfile.findOne = origProfFindOne;
     }
+  });
+
+  it("serializes poll vote counts and comment reply snapshots safely", () => {
+    const { doubtView, commentView } = require("../routes/doubts")._test;
+    const { StudyDoubt, StudyDoubtComment } = require("../models/StudyDoubt");
+    assert.ok(StudyDoubt.schema.path("postType"), "StudyDoubt.postType missing");
+    assert.ok(StudyDoubt.schema.path("pollOptions"), "StudyDoubt.pollOptions missing");
+    assert.ok(StudyDoubtComment.schema.path("replyTo.commentId"), "StudyDoubtComment.replyTo.commentId missing");
+
+    const pollView = doubtView({
+      _id: "507f1f77bcf86cd799439020",
+      authorId: "100",
+      authorName: "Riya",
+      postType: "poll",
+      title: "Which mock series?",
+      pollOptions: [
+        { text: "ICAI RTP", votes: ["100", "200"], voteCount: 2 },
+        { text: "MTP", votes: ["300"], voteCount: 1 },
+      ],
+      likes: ["200"],
+      likeCount: 1,
+      commentCount: 1,
+      createdAt: new Date(),
+    }, "200", false);
+
+    assert.equal(pollView.postType, "poll");
+    assert.equal(pollView.totalVotes, 3);
+    assert.equal(pollView.myVote, 0);
+    assert.equal(pollView.pollOptions[0].voted, true);
+    assert.equal(pollView.pollOptions[1].voted, false);
+
+    const cView = commentView({
+      _id: "507f1f77bcf86cd799439021",
+      doubtId: "507f1f77bcf86cd799439020",
+      authorId: "300",
+      authorName: "Aman",
+      text: "Try RTP first",
+      replyTo: {
+        commentId: "507f1f77bcf86cd799439019",
+        authorName: "Riya",
+        authorHandle: "abcd1234abcd1234",
+        text: "Should I do MTP or RTP?",
+      },
+      createdAt: new Date(),
+    }, "200", false);
+
+    assert.equal(cView.replyTo.authorName, "Riya");
+    assert.equal(cView.replyTo.text, "Should I do MTP or RTP?");
+    assert.equal(cView.authorId, undefined);
   });
 });

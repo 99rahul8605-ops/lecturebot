@@ -20,13 +20,22 @@ const mediaRefSchema = new Schema({
   channelMsgId: { type: Number, default: null },
 }, { _id: false });
 
+const pollOptionSchema = new Schema({
+  _id: false,
+  text: { type: String, required: true, maxlength: 80 },
+  votes: { type: [String], default: [] },
+  voteCount: { type: Number, default: 0, min: 0 },
+}, { _id: false });
+
 const StudyDoubt = getModel("StudyDoubt", new Schema({
   authorId: { type: String, required: true, index: true },
   authorName: { type: String, default: "Student", maxlength: 40 },
+  postType: { type: String, enum: ["doubt", "post", "poll"], default: "doubt", index: true },
   subject: { type: String, default: "General", maxlength: 40 },
   title: { type: String, required: true, maxlength: 140 },
   body: { type: String, default: "", maxlength: 1500 },
   image: { type: mediaRefSchema, default: null },
+  pollOptions: { type: [pollOptionSchema], default: [] },
   likes: { type: [String], default: [] },
   likeCount: { type: Number, default: 0, min: 0 },
   commentCount: { type: Number, default: 0, min: 0 },
@@ -48,6 +57,12 @@ const StudyDoubtComment = getModel("StudyDoubtComment", new Schema({
   authorName: { type: String, default: "Student", maxlength: 40 },
   text: { type: String, default: "", maxlength: 1000 },
   image: { type: mediaRefSchema, default: null },
+  replyTo: {
+    commentId: { type: Schema.Types.ObjectId, default: null },
+    authorName: { type: String, default: "", maxlength: 40 },
+    authorHandle: { type: String, default: "", maxlength: 32 },
+    text: { type: String, default: "", maxlength: 120 },
+  },
   isSolution: { type: Boolean, default: false },
   deleted: { type: Boolean, default: false },
   deletedBy: { type: String, default: "" },

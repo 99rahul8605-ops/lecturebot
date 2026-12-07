@@ -335,22 +335,39 @@ async function deleteChannelPhoto(img) {
 function doubtView(d, viewerUid, isMod, avatarMap, followingSet) {
   const likes = Array.isArray(d.likes) ? d.likes : [];
   const authorStr = String(d.authorId);
+  const viewerStr = String(viewerUid);
+  const postType = d.postType || "doubt";
+  const rawOpts = postType === "poll" && Array.isArray(d.pollOptions) ? d.pollOptions : [];
+  let myVote = null;
+  let totalVotes = 0;
+  const pollOptions = rawOpts.map((o, idx) => {
+    const votes = Array.isArray(o.votes) ? o.votes : [];
+    const voted = votes.includes(viewerStr);
+    if (voted) myVote = idx;
+    const count = votes.length || Number(o.voteCount || 0);
+    totalVotes += count;
+    return { index: idx, text: o.text || "", voteCount: count, voted };
+  });
   return {
     id: String(d._id),
+    postType,
     authorName: d.authorName || "Student",
     authorHandle: security.memberHandle("doubts", d.authorId),
     authorAvatarUrl: avatarMap ? avatarMap.get(authorStr) || null : null,
     following: followingSet ? followingSet.has(authorStr) : false,
-    mine: authorStr === String(viewerUid),
+    mine: authorStr === viewerStr,
     ...(isMod ? { authorId: authorStr } : {}),
     subject: d.subject || "General",
     title: d.title || "",
     body: d.body || "",
     imageUrl: mediaUrlFor(d.image),
+    pollOptions,
+    totalVotes,
+    myVote,
     likeCount: Number(d.likeCount || likes.length || 0),
-    liked: likes.includes(String(viewerUid)),
+    liked: likes.includes(viewerStr),
     commentCount: Number(d.commentCount || 0),
-    solved: !!d.solved,
+    solved: postType === "doubt" ? !!d.solved : false,
     solvedAt: d.solvedAt || null,
     acceptedCommentId: d.acceptedCommentId ? String(d.acceptedCommentId) : null,
     createdAt: d.createdAt,
@@ -359,6 +376,7 @@ function doubtView(d, viewerUid, isMod, avatarMap, followingSet) {
 
 function commentView(c, viewerUid, isMod, avatarMap, followingSet) {
   const authorStr = String(c.authorId);
+  const hasReply = c.replyTo && c.replyTo.commentId;
   return {
     id: String(c._id),
     doubtId: String(c.doubtId),
@@ -370,6 +388,14 @@ function commentView(c, viewerUid, isMod, avatarMap, followingSet) {
     ...(isMod ? { authorId: authorStr } : {}),
     text: c.text || "",
     imageUrl: mediaUrlFor(c.image),
+    replyTo: hasReply
+      ? {
+          commentId: String(c.replyTo.commentId),
+          authorName: c.replyTo.authorName || "Student",
+          authorHandle: c.replyTo.authorHandle || "",
+          text: c.replyTo.text || "",
+        }
+      : null,
     isSolution: !!c.isSolution,
     createdAt: c.createdAt,
   };
@@ -671,10 +697,23 @@ router.get("/", auth, wrap(async (req, res) => {
   const before = req.query.before ? new Date(String(req.query.before)) : null;
 
   const query = { deleted: false };
-  if (filter === "open") query.solved = false;
-  else if (filter === "solved") query.solved = true;
-  else if (filter === "mine") query.authorId = req.uid;
-  else if (filter === "following") {
+  const andClauses = [];
+  const legacyDoubtFilter = { $or: [{ postType: "doubt" }, { postType: { $exists: false } }, { postType: null }] };
+  if (filter === "open") {
+    andClauses.push(legacyDoubtFilter);
+    query.solved = false;
+  } else if (filter === "solved") {
+    andClauses.push(legacyDoubtFilter);
+    query.solved = true;
+  } else if (filter === "doubts") {
+    andClauses.push(legacyDoubtFilter);
+  } else if (filter === "polls") {
+    query.postType = "poll";
+  } else if (filter === "posts") {
+    query.postType = "post";
+  } else if (filter === "mine") {
+    query.authorId = req.uid;
+  } else if (filter === "following") {
     const follows = await StudyDoubtFollow.find({ followerId: req.uid }).select("targetId").lean();
     const targetIds = follows.map((f) => String(f.targetId));
     if (!targetIds.length) {
@@ -694,8 +733,9 @@ router.get("/", auth, wrap(async (req, res) => {
   if (subject && subject.toLowerCase() !== "all") query.subject = subject;
   if (q) {
     const rx = new RegExp(escRegex(q), "i");
-    query.$or = [{ title: rx }, { body: rx }, { subject: rx }];
+    andClauses.push({ $or: [{ title: rx }, { body: rx }, { subject: rx }] });
   }
+  if (andClauses.length) query.$and = andClauses;
   if (before && !Number.isNaN(before.getTime())) query.createdAt = { $lt: before };
 
   const dayStart = istDayStart();
@@ -736,17 +776,34 @@ router.get("/", auth, wrap(async (req, res) => {
   });
 }));
 
-// Create a doubt
+// Create a community entry (doubt, general post, or poll)
 router.post("/", auth, wrap(async (req, res) => {
   const prof = await ensureWriteAllowed(req, res);
   if (!prof) return;
 
+  const rawType = String((req.body && req.body.postType) || "doubt").toLowerCase();
+  const postType = ["doubt", "post", "poll"].includes(rawType) ? rawType : "doubt";
   const title = cleanInput(req.body && req.body.title, 140, true);
   const body = cleanInput(req.body && req.body.body, 1500, false);
   const subject = cleanInput((req.body && req.body.subject) || "General", 40, true) || "General";
   const mediaToken = req.body && req.body.mediaToken ? String(req.body.mediaToken) : "";
 
-  if (title.length < 3) return bad(res, "Please enter a clear doubt title (at least 3 characters)");
+  if (title.length < 3) return bad(res, "Please enter a clear title (at least 3 characters)");
+
+  let pollOptions = [];
+  if (postType === "poll") {
+    const rawOpts = Array.isArray(req.body && req.body.pollOptions) ? req.body.pollOptions : [];
+    const seen = new Set();
+    for (const rawOpt of rawOpts) {
+      const optText = cleanInput(rawOpt, 80, true);
+      if (optText && !seen.has(optText.toLowerCase())) {
+        seen.add(optText.toLowerCase());
+        pollOptions.push({ text: optText, votes: [], voteCount: 0 });
+      }
+      if (pollOptions.length >= 5) break;
+    }
+    if (pollOptions.length < 2) return bad(res, "Please add at least 2 distinct poll options");
+  }
 
   let image = null;
   if (mediaToken) {
@@ -757,21 +814,23 @@ router.post("/", auth, wrap(async (req, res) => {
 
   if (!isModUser(req.uid)) {
     const wait = checkCooldown(_lastDoubtAt, req.uid, DOUBT_COOLDOWN_MS);
-    if (wait > 0) return bad(res, `Please wait ${Math.ceil(wait / 1000)}s before posting another doubt.`, 429);
+    if (wait > 0) return bad(res, `Please wait ${Math.ceil(wait / 1000)}s before posting again.`, 429);
 
     const todayCount = await StudyDoubt.countDocuments({ authorId: req.uid, createdAt: { $gte: istDayStart() } });
     if (todayCount >= MAX_DOUBTS_PER_DAY) {
-      return bad(res, `Daily limit of ${MAX_DOUBTS_PER_DAY} doubts reached. Try again tomorrow.`, 429);
+      return bad(res, `Daily limit of ${MAX_DOUBTS_PER_DAY} posts reached. Try again tomorrow.`, 429);
     }
   }
 
   const created = await StudyDoubt.create({
     authorId: req.uid,
     authorName: prof.name || req.tgName,
+    postType,
     subject,
     title,
     body,
     image,
+    pollOptions,
   });
 
   const avatarMap = await loadAvatarMap([req.uid]);
@@ -1067,11 +1126,50 @@ router.post("/:id/like", auth, wrap(async (req, res) => {
   res.json({ liked: likes.includes(req.uid), likeCount: likes.length });
 }));
 
-// Mark solved / reopen (author only)
+// Vote on a poll (single choice; tapping same option again withdraws vote)
+router.post("/:id/vote", auth, wrap(async (req, res) => {
+  if (!isId(req.params.id)) return bad(res, "Invalid post id");
+  if (_hooks.isBanned(req.uid)) return bad(res, "Account banned", 403);
+
+  const optionIndex = Number(req.body && req.body.optionIndex);
+  const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
+  if (!doubt) return bad(res, "Post not found", 404);
+  if ((doubt.postType || "doubt") !== "poll") return bad(res, "This post is not a poll");
+  if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= doubt.pollOptions.length) {
+    return bad(res, "Invalid poll option");
+  }
+
+  const alreadyOnTarget = Array.isArray(doubt.pollOptions[optionIndex].votes) && doubt.pollOptions[optionIndex].votes.includes(req.uid);
+  // Remove user from all options atomically, then add to chosen option if switching/casting
+  await StudyDoubt.updateOne(
+    { _id: doubt._id },
+    { $pull: { "pollOptions.$[].votes": req.uid } }
+  );
+  if (!alreadyOnTarget) {
+    await StudyDoubt.updateOne(
+      { _id: doubt._id },
+      { $addToSet: { [`pollOptions.${optionIndex}.votes`]: req.uid } }
+    );
+  }
+  const refreshed = await StudyDoubt.findById(doubt._id);
+  if (refreshed && Array.isArray(refreshed.pollOptions)) {
+    let dirty = false;
+    for (const opt of refreshed.pollOptions) {
+      const c = Array.isArray(opt.votes) ? opt.votes.length : 0;
+      if (opt.voteCount !== c) { opt.voteCount = c; dirty = true; }
+    }
+    if (dirty) await refreshed.save();
+  }
+  const view = doubtView((refreshed || doubt).toObject(), req.uid, isModUser(req.uid));
+  res.json({ pollOptions: view.pollOptions, totalVotes: view.totalVotes, myVote: view.myVote });
+}));
+
+// Mark solved / reopen (author only, doubts only)
 router.post("/:id/solve", auth, wrap(async (req, res) => {
   if (!isId(req.params.id)) return bad(res, "Invalid doubt id");
   const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
   if (!doubt) return bad(res, "Doubt not found", 404);
+  if ((doubt.postType || "doubt") !== "doubt") return bad(res, "Only doubts can be marked solved");
   if (String(doubt.authorId) !== req.uid) return bad(res, "Only the doubt author can mark this solved", 403);
 
   doubt.solved = !doubt.solved;
@@ -1085,11 +1183,12 @@ router.post("/:id/solve", auth, wrap(async (req, res) => {
   });
 }));
 
-// Accept (or un-accept) an answer as the solution & award solver points (author only)
+// Accept (or un-accept) an answer as the solution & award solver points (author only, doubts only)
 router.post("/:id/comments/:cid/accept", auth, wrap(async (req, res) => {
   if (!isId(req.params.id) || !isId(req.params.cid)) return bad(res, "Invalid id");
   const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
   if (!doubt) return bad(res, "Doubt not found", 404);
+  if ((doubt.postType || "doubt") !== "doubt") return bad(res, "Only doubts support accepted solutions");
   if (String(doubt.authorId) !== req.uid) return bad(res, "Only the doubt author can accept a solution", 403);
 
   const comment = await StudyDoubtComment.findOne({ _id: req.params.cid, doubtId: doubt._id, deleted: false });
@@ -1164,6 +1263,7 @@ router.post("/:id/comments", auth, wrap(async (req, res) => {
 
   const text = cleanInput(req.body && req.body.text, 1000, false);
   const mediaToken = req.body && req.body.mediaToken ? String(req.body.mediaToken) : "";
+  const replyToId = req.body && req.body.replyToId ? String(req.body.replyToId) : "";
 
   let image = null;
   if (mediaToken) {
@@ -1171,7 +1271,20 @@ router.post("/:id/comments", auth, wrap(async (req, res) => {
     if (!verified) return bad(res, "Invalid or expired image upload. Please re-attach the image.");
     image = verified;
   }
-  if (!text && !image) return bad(res, "Write an answer or attach an image");
+  if (!text && !image) return bad(res, "Write a comment or attach an image");
+
+  let replyTo = null;
+  if (replyToId) {
+    if (!isId(replyToId)) return bad(res, "Invalid reply target");
+    const targetComment = await StudyDoubtComment.findOne({ _id: replyToId, doubtId: doubt._id, deleted: false }).lean();
+    if (!targetComment) return bad(res, "Reply target not found", 404);
+    replyTo = {
+      commentId: targetComment._id,
+      authorName: targetComment.authorName || "Student",
+      authorHandle: security.memberHandle("doubts", targetComment.authorId),
+      text: (targetComment.text || (targetComment.image ? "Photo attachment" : "")).slice(0, 120),
+    };
+  }
 
   if (!isModUser(req.uid)) {
     const wait = checkCooldown(_lastCommentAt, req.uid, COMMENT_COOLDOWN_MS);
@@ -1179,7 +1292,7 @@ router.post("/:id/comments", auth, wrap(async (req, res) => {
 
     const todayComments = await StudyDoubtComment.countDocuments({ authorId: req.uid, createdAt: { $gte: istDayStart() } });
     if (todayComments >= MAX_COMMENTS_PER_DAY) {
-      return bad(res, `Daily limit of ${MAX_COMMENTS_PER_DAY} answers reached.`, 429);
+      return bad(res, `Daily limit of ${MAX_COMMENTS_PER_DAY} comments reached.`, 429);
     }
   }
 
@@ -1189,6 +1302,7 @@ router.post("/:id/comments", auth, wrap(async (req, res) => {
     authorName: prof.name || req.tgName,
     text,
     image,
+    ...(replyTo ? { replyTo } : {}),
   });
   await StudyDoubt.updateOne({ _id: doubt._id }, { $inc: { commentCount: 1 } });
 
@@ -1232,4 +1346,4 @@ module.exports = router;
 module.exports.setBot = setBot;
 module.exports.setDoubtHooks = setDoubtHooks;
 module.exports.handleReportCallback = handleReportCallback;
-module.exports._test = { applyModerationAction, cleanInput, istDayKey, adjustSolverPoints, revokeDoubtSolutionReward, toggleFollowUser, SOLVE_POINTS };
+module.exports._test = { applyModerationAction, cleanInput, istDayKey, adjustSolverPoints, revokeDoubtSolutionReward, toggleFollowUser, doubtView, commentView, SOLVE_POINTS };

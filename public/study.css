@@ -313,3 +313,25 @@ body:not(.light-mode).st-focus .bottom-nav{background:#25221B}
 .st-db-popup-btns{display:flex;gap:8px;width:100%;margin-top:8px}
 .st-db-popup-btn{flex:1;min-height:40px;border-radius:10px;border:1px solid var(--border);background:var(--surface2);color:var(--text);font-size:13px;font-weight:500}
 .st-db-popup-btn.is-primary{border:0;background:var(--accent);color:var(--on-accent,#fff);font-weight:600}
+.st-db-status.is-poll{background:rgba(212,242,92,.14);color:var(--text)}
+.st-db-status.is-post{background:var(--surface3);color:var(--text2)}
+.st-db-poll{display:flex;flex-direction:column;gap:8px;margin-top:2px}
+.st-db-poll-opt{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-height:40px;padding:8px 12px;border-radius:10px;border:1px solid var(--border);background:var(--surface3);color:var(--text);font-size:13px;font-weight:500;text-align:left}
+.st-db-poll-opt.on{border-color:var(--accent)}
+.st-db-poll-bar{position:absolute;left:0;top:0;bottom:0;background:rgba(212,242,92,.18);pointer-events:none}
+.st-db-poll-txt,.st-db-poll-meta{position:relative;z-index:1;display:inline-flex;align-items:center;gap:6px}
+.st-db-poll-meta{color:var(--text2);font-size:12px;flex-shrink:0}
+.st-db-poll-edits{display:flex;flex-direction:column;gap:8px}
+.st-db-poll-edit{display:flex;align-items:center;gap:8px}
+.st-db-poll-edit input{flex:1}
+.st-db-addopt{align-self:flex-start;display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:0 12px;border-radius:8px;border:1px dashed var(--border);background:transparent;color:var(--text2);font-size:12px;font-weight:500}
+.st-db-cquote{display:flex;flex-direction:column;gap:2px;width:100%;padding:6px 10px;border:0;border-left:2px solid var(--accent);border-radius:6px;background:var(--surface3);text-align:left;cursor:pointer}
+.st-db-cquote b{font-size:12px;font-weight:600;color:var(--text)}
+.st-db-cquote span{font-size:12px;font-weight:400;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.st-db-comment.flash{border-color:var(--accent)}
+.st-db-reply-bar{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;border-left:2px solid var(--accent);background:var(--surface3)}
+.st-db-reply-bar>i{font-size:16px;color:var(--text2);flex-shrink:0}
+.st-db-rb-txt{flex:1;min-width:0}
+.st-db-rb-txt b{display:block;font-size:12px;font-weight:600;color:var(--text)}
+.st-db-rb-txt span{display:block;font-size:12px;font-weight:400;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.st-db-reply-bar button{width:28px;height:28px;border:0;background:transparent;color:var(--text2);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
