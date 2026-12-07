@@ -2439,37 +2439,10 @@ async function checkAdBlocker() {
       return false;
     }
     startAdBlockerMonitoring(); // initial load succeeded — start watching for it being turned on later
-    setupInAppInterstitial();   // start the passive ambient ad stream (see function for why it's separate)
     return false;
   } catch (e) {
     return false; // never block a legit user over an unexpected error here
   }
-}
-
-// Monetag's third documented format for this zone — "In-App Interstitial" —
-// isn't a per-action reward-gated call like the other two; it's a
-// self-scheduling ambient ad stream that Monetag's own SDK manages
-// internally once configured (no .then()/.catch() reward callback exists for
-// it, per Monetag's own docs). Set up once per app session, not tied to any
-// specific button/action, and not part of the Rewarded Interstitial/Popup
-// rotation used for Spin and Watch Ad (those two are the only formats that
-// can actually confirm a genuine watch before granting a reward).
-var _inAppInterstitialStarted = false;
-function setupInAppInterstitial() {
-  if (_adProvider !== 'monetag') return; // AdsGram has no Monetag ambient format
-  if (_inAppInterstitialStarted || !_monetagReady() || window._adsFreeActive) return;
-  _inAppInterstitialStarted = true;
-  try {
-    _monetagShow({
-      type: 'inApp',
-      // 2 ads within 20 minutes (0.333 hours), at least 60s apart, first one
-      // 5s after the page loads. Session persists across navigation (last
-      // digit 0 = everyPage: false). Reduced from the default 2-per-6-min
-      // (~20 ads/hour) down to ~6 ads/hour max, so it stays present without
-      // being frustrating.
-      inAppSettings: { frequency: 2, capping: 0.334, interval: 60, timeout: 5, everyPage: false }
-    });
-  } catch (e) { /* purely ambient — failing here shouldn't affect anything else */ }
 }
 
 // Re-checks periodically (and whenever the user comes back to the app) so
