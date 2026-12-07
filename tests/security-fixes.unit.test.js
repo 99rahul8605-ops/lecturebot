@@ -158,4 +158,49 @@ describe("Root Security Fixes — Models, Study Isolation & Moderation", () => {
     assert.equal(verifyMediaQuery("ch:-100123456", chQs.get("exp"), chQs.get("sig")), true);
     assert.equal(verifyMediaQuery("ch:-100999999", chQs.get("exp"), chQs.get("sig")), false);
   });
+
+  it("handles sparse/null subdocuments and non-array premiumUsers cleanly in publicBatchView", () => {
+    const courseRouter = require("../routes/course");
+    const dirtyBatch = {
+      _id: "b1",
+      name: "CA Inter",
+      isPublic: true,
+      isPremium: false,
+      premiumUsers: null,
+      subjects: [
+        null,
+        {
+          _id: "s1",
+          name: "Accounts",
+          chapters: [
+            null,
+            {
+              _id: "c1",
+              name: "Ch 1",
+              lectures: [null, { _id: "l1", name: "Lec 1", link: "abc123code", notes: "" }],
+              units: [null, { _id: "u1", name: "U1", lectures: [null, { _id: "l2", name: "Lec 2", link: "https://example.com/v", notes: "https://t.me/bot?start=n1" }] }],
+            },
+          ],
+        },
+      ],
+    };
+    const out = courseRouter.publicBatchView(dirtyBatch, "999", new Set());
+    assert.equal(out.subjects.length, 1);
+    assert.equal(out.subjects[0].chapters[0].lectures.length, 1);
+    assert.equal(out.subjects[0].chapters[0].lectures[0].link, "srv0");
+    assert.equal(out.subjects[0].chapters[0].units[0].lectures[0].notes, "srv0");
+    assert.deepEqual(out.premiumUsers, []);
+
+    const premBatch = { _id: "b2", isPublic: true, isPremium: true, premiumUsers: [12345, "777"], subjects: [{ _id: "s2", chapters: [{ _id: "c2", lectures: [{ _id: "l3", link: "secretcode" }], units: [] }] }] };
+    const unlockedView = courseRouter.publicBatchView(premBatch, "12345", new Set());
+    assert.equal(unlockedView.subjects[0].chapters[0].lectures[0].link, "srv0");
+    assert.deepEqual(unlockedView.premiumUsers, ["12345"]);
+
+    const lockedView = courseRouter.publicBatchView(premBatch, "888", new Set());
+    assert.equal(lockedView.subjects[0].chapters[0].lectures[0].link, "");
+    assert.deepEqual(lockedView.premiumUsers, []);
+
+    const rewardView = courseRouter.publicBatchView(premBatch, "888", new Set(["b2"]));
+    assert.equal(rewardView.subjects[0].chapters[0].lectures[0].link, "srv0");
+  });
 });

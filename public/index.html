@@ -1522,27 +1522,33 @@ async function load() {
   // Fetch fresh data in background
   try {
     var fresh = await apiFetch('/api/batches');
+    if (!Array.isArray(fresh)) throw new Error('Invalid batches response');
     // Only update if data has changed
     if (JSON.stringify(fresh) !== JSON.stringify(batches)) {
       batches = fresh;
       renderBatches(batches);
     }
-    localStorage.setItem(_batchesCacheKey(), JSON.stringify(fresh));
+    try { localStorage.setItem(_batchesCacheKey(), JSON.stringify(fresh)); } catch(_) {}
   } catch(e) {
-    if (e && /401|403|banned|unauthorized/i.test(String(e.message))) {
+    console.error('[load] /api/batches error:', e);
+    var msg = String((e && e.message) || '');
+    if ((e && (e.status === 401 || e.status === 403)) || /401|403|banned|unauthorized/i.test(msg)) {
       _purgeUserCaches();
       batches = [];
       renderBatches(batches);
-      if (/401|unauthorized/i.test(String(e.message)) && typeof _showUnauthorizedGate === 'function') {
-        _showUnauthorizedGate();
-        return;
+      if ((e && e.status === 401) || /401|unauthorized/i.test(msg)) {
+        if (typeof _showUnauthorizedGate === 'function') {
+          _showUnauthorizedGate();
+          return;
+        }
       }
     }
     if (!batches.length) {
+      var detail = (e && e.status) ? (' (HTTP ' + e.status + ')') : (/timed out/i.test(msg) ? ' (Timeout)' : '');
       var bento = document.getElementById('batchBento');
-      if (bento) bento.innerHTML = '<div class="empty"><i class="ti ti-wifi-off"></i>Load failed</div>';
+      if (bento) bento.innerHTML = '<div class="empty"><i class="ti ti-wifi-off"></i>Load failed' + _escHtml(detail) + '<div style="margin-top:10px"><button class="hm-chip on" onclick="load()">Retry</button></div></div>';
       var fg = document.getElementById('freeBatchGrid');
-      if (fg) fg.innerHTML = '<div class="empty" style="grid-column:1/-1"><i class="ti ti-wifi-off"></i>Load failed</div>';
+      if (fg) fg.innerHTML = '<div class="empty" style="grid-column:1/-1"><i class="ti ti-wifi-off"></i>Load failed' + _escHtml(detail) + '</div>';
     }
   }
 }
@@ -2596,13 +2602,18 @@ async function checkAdminAccess() {
 
 async function apiFetch(url, method, body) {
   var controller = new AbortController();
-  var timer = setTimeout(function(){ controller.abort(); }, 15000); // 15s timeout
+  var timer = setTimeout(function(){ controller.abort(); }, 30000); // 30s timeout for large payloads on mobile
   var opts = { method: method||'GET', headers: {'Content-Type':'application/json','x-tg-init-data': tg?tg.initData:''}, signal: controller.signal };
   if (body) opts.body = JSON.stringify(body);
   try {
     var r = await fetch(url, opts);
     clearTimeout(timer);
-    if (!r.ok) throw new Error(await r.text());
+    if (!r.ok) {
+      var txt = await r.text();
+      var err = new Error(txt || ('HTTP ' + r.status));
+      err.status = r.status;
+      throw err;
+    }
     return r.json();
   } catch(e) {
     clearTimeout(timer);
@@ -3395,11 +3406,15 @@ async function delBatch(bid){if(!confirm('Batch delete?'))return;try{await apiFe
 // ── Demo Lectures ─────────────────────────────────────────────────────────────
 function _getAllDemoLectures(batch) {
   var demos = [];
+  if (!batch || typeof batch !== 'object') return demos;
   (batch.subjects || []).forEach(s => {
+    if (!s || typeof s !== 'object') return;
     (s.chapters || []).forEach(c => {
-      (c.lectures || []).forEach(l => { if (l.isDemo) demos.push({...l, _subj: s.name, _chap: c.name}); });
+      if (!c || typeof c !== 'object') return;
+      (c.lectures || []).forEach(l => { if (l && l.isDemo) demos.push({...l, _subj: s.name, _chap: c.name}); });
       (c.units || []).forEach(u => {
-        (u.lectures || []).forEach(l => { if (l.isDemo) demos.push({...l, _subj: s.name, _chap: c.name, _unit: u.name}); });
+        if (!u || typeof u !== 'object') return;
+        (u.lectures || []).forEach(l => { if (l && l.isDemo) demos.push({...l, _subj: s.name, _chap: c.name, _unit: u.name}); });
       });
     });
   });

@@ -51,7 +51,7 @@ function refreshBotCommandMenu(userId) {
 }
 const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch((e) => {
-  console.error("[course]", req.method, req.path, e && e.message);
+  console.error("[course]", req.method, req.path, e && e.stack ? e.stack : (e && e.message));
   if (!res.headersSent) res.status(e.status || 500).json({ error: e.status ? e.message : "Server error" });
 });
 function areAdsEnabled() {
@@ -276,6 +276,7 @@ router.delete('/admins/:uid', verifyOwner, (req, res) => {
 
 // ── Helper: strip premium & coming-soon links ─────────────────────────────────
 function _maskLecForStudent(l, locked) {
+  if (!l || typeof l !== 'object') return null;
   if (l.comingSoon) return { ...l, link: '', notes: '' };
   if (locked && !l.isDemo) return { ...l, link: '', notes: '' };
   return {
@@ -284,17 +285,19 @@ function _maskLecForStudent(l, locked) {
     notes: _isBotRef(l.notes) ? BOT_CODE_MASK : (l.notes || ''),
   };
 }
+function _cleanArr(v) { return Array.isArray(v) ? v.filter(x => x && typeof x === 'object') : []; }
 function stripPremiumLinks(b) {
+  if (!b || typeof b !== 'object') return b;
   return {
     ...b,
-    subjects: (b.subjects||[]).map(s => ({
+    subjects: _cleanArr(b.subjects).map(s => ({
       ...s,
-      chapters: (s.chapters||[]).map(c => ({
+      chapters: _cleanArr(s.chapters).map(c => ({
         ...c,
-        lectures: (c.lectures||[]).map(l => _maskLecForStudent(l, true)),
-        units: (c.units||[]).map(u => ({
+        lectures: _cleanArr(c.lectures).map(l => _maskLecForStudent(l, true)).filter(Boolean),
+        units: _cleanArr(c.units).map(u => ({
           ...u,
-          lectures: (u.lectures||[]).map(l => _maskLecForStudent(l, true))
+          lectures: _cleanArr(u.lectures).map(l => _maskLecForStudent(l, true)).filter(Boolean)
         }))
       }))
     }))
@@ -307,25 +310,26 @@ function _isBotRef(v) {
   if (!v) return false;
   return /^[A-Za-z0-9_-]{4,64}$/.test(v) || /^(https?:\/\/)?(www\.)?t(elegram)?\.me\//i.test(v);
 }
-function publicBatchView(b, userId) {
-  const entitled = !b.isPremium || hasPremiumAccess(userId, b);
-  const raw = JSON.parse(JSON.stringify(b));
+function publicBatchView(b, userId, activeRewardIds) {
+  if (!b || typeof b !== 'object') return b;
+  const uid = String(userId || '');
+  const entitled = !b.isPremium || hasPremiumAccess(uid, b, activeRewardIds);
   const base = {
-    ...raw,
-    subjects: (raw.subjects||[]).map(s => ({
+    ...b,
+    subjects: _cleanArr(b.subjects).map(s => ({
       ...s,
-      chapters: (s.chapters||[]).map(c => ({
+      chapters: _cleanArr(s.chapters).map(c => ({
         ...c,
-        lectures: (c.lectures||[]).map(l => _maskLecForStudent(l, !entitled)),
-        units: (c.units||[]).map(u => ({
+        lectures: _cleanArr(c.lectures).map(l => _maskLecForStudent(l, !entitled)).filter(Boolean),
+        units: _cleanArr(c.units).map(u => ({
           ...u,
-          lectures: (u.lectures||[]).map(l => _maskLecForStudent(l, !entitled))
+          lectures: _cleanArr(u.lectures).map(l => _maskLecForStudent(l, !entitled)).filter(Boolean)
         }))
       }))
     }))
   };
-  const mine = (b.premiumUsers || []).map(String).includes(String(userId));
-  base.premiumUsers = mine ? [String(userId)] : [];
+  const mine = Array.isArray(b.premiumUsers) && b.premiumUsers.map(String).includes(uid);
+  base.premiumUsers = mine ? [uid] : [];
   return base;
 }
 
@@ -335,10 +339,12 @@ function publicBatchView(b, userId) {
 // one is sufficient — this is the single source of truth used everywhere batch
 // content is gated, so the reward system and the permanent-access system never
 // have to be kept in sync manually.
-function hasPremiumAccess(userId, batch) {
-  if (!userId) return false;
-  if ((batch.premiumUsers || []).includes(userId)) return true;
-  return db.batchRewardAccess.hasAccess(userId, String(batch._id));
+function hasPremiumAccess(userId, batch, activeRewardIds) {
+  if (!userId || !batch || typeof batch !== 'object') return false;
+  const uid = String(userId);
+  if (Array.isArray(batch.premiumUsers) && batch.premiumUsers.map(String).includes(uid)) return true;
+  if (activeRewardIds instanceof Set) return activeRewardIds.has(String(batch._id));
+  return db.batchRewardAccess.hasAccess(uid, String(batch._id));
 }
 
 // ── Helper: save batch to MongoDB async (backup) ──────────────────────────────
@@ -516,7 +522,14 @@ router.get("/batches", wrap(async (req, res) => {
   const userId = getRequestUserId(req);
   if (!userId) return res.status(401).json({ error: 'Unauthorized' });
   if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
-  res.json(db.batch.getAll().filter(b => b.isPublic === true).map(b => publicBatchView(b, userId)));
+  let activeRewardIds = new Set();
+  try {
+    activeRewardIds = new Set(db.batchRewardAccess.listActiveByUser(String(userId)).map(r => String(r.batchId)));
+  } catch (_) {}
+  const list = db.batch.getAll()
+    .filter(b => b && b.isPublic === true)
+    .map(b => publicBatchView(b, userId, activeRewardIds));
+  res.json(list);
 }));
 
 router.get("/batches/:bid", wrap(async (req, res) => {
@@ -2367,6 +2380,7 @@ module.exports.getSpinDailyLimit = getSpinDailyLimit;
 module.exports.hasAdminPower = hasAdminPower;
 module.exports.isAnyAdmin = isAnyAdmin;
 module.exports.hasPremiumAccess = hasPremiumAccess;
+module.exports.publicBatchView = publicBatchView;
 module.exports.setClientConfigProvider = setClientConfigProvider;
 module.exports.ADMIN_POWER_DEFS = ADMIN_POWER_DEFS;
 module.exports.buildStatsSnapshot = buildStatsSnapshot;

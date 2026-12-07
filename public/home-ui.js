@@ -23,11 +23,14 @@
   // watched / total lectures of a batch (lectures inside units count too; "coming soon" ones don't)
   function progress(b) {
     var total = 0, done = 0;
+    if (!b || typeof b !== 'object') return { total: 0, done: 0, pct: 0 };
     (b.subjects || []).forEach(function (s) {
+      if (!s) return;
       (s.chapters || []).forEach(function (c) {
-        var all = (c.lectures || []).slice();
-        (c.units || []).forEach(function (u) { all = all.concat(u.lectures || []); });
-        all.forEach(function (l) { if (l.comingSoon) return; total++; if (isLectureWatched(l._id)) done++; });
+        if (!c) return;
+        var all = Array.isArray(c.lectures) ? c.lectures.slice() : [];
+        (c.units || []).forEach(function (u) { if (u && Array.isArray(u.lectures)) all = all.concat(u.lectures); });
+        all.forEach(function (l) { if (!l || l.comingSoon) return; total++; if (isLectureWatched(l._id)) done++; });
       });
     });
     return { total: total, done: done, pct: total ? Math.round(done / total * 100) : 0 };
