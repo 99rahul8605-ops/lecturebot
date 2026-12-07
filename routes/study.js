@@ -33,8 +33,16 @@ const MAX_COADMINS = 3;
 const MAX_SESSION_SEC = 12 * 60 * 60;        // one session can never exceed 12h
 const BEAT_GAP_CAP_MS = 90 * 1000;           // count at most 90s per heartbeat
 const STALE_AFTER_MS = 120 * 1000;           // no heartbeat for 2 min => timer ended
+const MAX_IDLE_PAUSE_MS = 30 * 60 * 1000;    // pause/break longer than 30 min => auto-finish
 const MIN_SAVE_SEC = 30;                     // ignore sessions shorter than this
 const SUBJECT_COLORS = ["#FFB38A", "#7FD1A8", "#A79BE8", "#7DB8E8", "#F2B544", "#E88FB4"];
+
+let _studyHooks = {
+  isBanned: () => false,
+};
+function setStudyHooks(hooks) {
+  _studyHooks = Object.assign({}, _studyHooks, hooks || {});
+}
 
 // ── Bot (for invite links) ──────────────────────────────────────────────────
 let _bot = null;
@@ -55,6 +63,7 @@ function auth(req, res, next) {
   const u = verifyInitData(req.headers["x-tg-init-data"]);
   if (!u) return res.status(401).json({ error: "Unauthorized" });
   req.uid = String(u.id);
+  if (_studyHooks.isBanned(req.uid)) return res.status(403).json({ error: "Account banned" });
   req.tgName = String(u.first_name || u.username || "Student").slice(0, 30);
   next();
 }
@@ -95,8 +104,9 @@ async function finalizePresence(p) {
   const sec = Math.min(Math.floor(p.focusSec), MAX_SESSION_SEC);
   if (sec < MIN_SAVE_SEC) return null;
   const ended = new Date(Math.min(p.lastBeat, Date.now()));
+  const startDay = dayKey(new Date(p.startedAt));
   const doc = await StudySession.create({
-    userId: p.userId, day: dayKey(new Date(p.startedAt)),
+    userId: p.userId, day: startDay,
     subjectId: p.subjectId || null, subjectName: p.subjectName || "", subjectColor: p.subjectColor || "#B8B2A3",
     taskId: p.taskId || null, mode: p.mode,
     startedAt: new Date(p.startedAt), endedAt: ended, durationSec: sec,
@@ -104,16 +114,29 @@ async function finalizePresence(p) {
   _cache.clear();
   return doc;
 }
+function clearLive(userId) {
+  const p = live.get(String(userId));
+  if (p) live.delete(p.userId);
+}
 const sweeper = setInterval(() => {
   const now = Date.now();
+  const today = dayKey(new Date(now));
   for (const p of live.values()) {
-    if (now - p.lastBeat > STALE_AFTER_MS) finalizePresence(p).catch((e) => console.error("[study] sweep", e.message));
+    const staleBeat = now - p.lastBeat > STALE_AFTER_MS;
+    const stalePause = p.status !== "focus" && p.pausedSince && (now - p.pausedSince > MAX_IDLE_PAUSE_MS);
+    const crossedDay = dayKey(new Date(p.startedAt)) !== today;
+    if (staleBeat || stalePause || crossedDay) {
+      finalizePresence(p).catch((e) => console.error("[study] sweep", e.message));
+    }
   }
 }, 30 * 1000);
 if (sweeper.unref) sweeper.unref();
 
-// Focus seconds of the user's *running* session (0 if none)
-const liveSecOf = (uid) => { const p = live.get(uid); return p ? Math.floor(p.focusSec) : 0; };
+// Focus seconds of the user's *running* session today (0 if none or from another day)
+const liveSecOf = (uid) => {
+  const p = live.get(uid);
+  return p && dayKey(new Date(p.startedAt)) === dayKey() ? Math.floor(p.focusSec) : 0;
+};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SHARED QUERIES
@@ -143,6 +166,7 @@ async function secByUser(day, userIds) {
   const map = new Map(rows.map((r) => [r._id, r.sec]));
   if (day === dayKey()) {
     for (const p of live.values()) {
+      if (dayKey(new Date(p.startedAt)) !== day) continue;
       if (userIds && !userIds.includes(p.userId)) continue;
       map.set(p.userId, (map.get(p.userId) || 0) + Math.floor(p.focusSec));
     }
@@ -158,7 +182,7 @@ async function daySummary(uid, day) {
   ]);
   const by = rows.map((r) => ({ subjectId: r._id.id ? String(r._id.id) : null, name: r._id.name || "No subject", color: r._id.color, sec: r.sec }));
   const p = live.get(uid);
-  if (p && day === dayKey()) {
+  if (p && day === dayKey() && dayKey(new Date(p.startedAt)) === day) {
     const sid = p.subjectId ? String(p.subjectId) : null;
     const hit = by.find((x) => x.subjectId === sid);
     if (hit) hit.sec += Math.floor(p.focusSec);
@@ -229,6 +253,9 @@ router.put("/profile", auth, wrap(async (req, res) => {
   const prof = await StudyProfile.findOneAndUpdate({ userId: req.uid }, { $set: { ...set, name: req.tgName } },
     { upsert: true, new: true, setDefaultsOnInsert: true }).lean();
   const p = live.get(req.uid); if (p && set.anonymous !== undefined) p.anonymous = !!set.anonymous;
+  if (set.anonymous !== undefined) {
+    for (const k of _cache.keys()) if (k.startsWith("lb:")) _cache.delete(k);
+  }
   res.json({ profile: { dailyTargetMin: prof.dailyTargetMin, anonymous: !!prof.anonymous, pomodoro: prof.pomodoro } });
 }));
 
@@ -353,23 +380,36 @@ router.post("/timer/start", auth, wrap(async (req, res) => {
   const p = {
     userId: req.uid, name: prof.name || req.tgName, anonymous: !!prof.anonymous,
     subjectId: subject ? subject._id : null, subjectName: subject ? subject.name : "", subjectColor: subject ? subject.color : "#B8B2A3",
-    taskId, mode, startedAt: now, status: "focus", lastBeat: now, focusSec: 0,
+    taskId, mode, startedAt: now, status: "focus", pausedSince: null, lastBeat: now, focusSec: 0,
   };
   live.set(req.uid, p);
   res.json({ serverNow: now, timer: presenceView(p) });
 }));
 
-router.post("/timer/beat", auth, (req, res) => {
+router.post("/timer/beat", auth, wrap(async (req, res) => {
   const p = live.get(req.uid);
   if (!p) return res.status(404).json({ error: "no_timer" });
   const now = Date.now();
+  // Roll over cleanly if an IST midnight boundary was crossed so yesterday's minutes never spill into today.
+  if (dayKey(new Date(p.startedAt)) !== dayKey(new Date(now))) {
+    await finalizePresence(p);
+    return res.status(404).json({ error: "no_timer" });
+  }
+  if (p.status !== "focus" && p.pausedSince && (now - p.pausedSince > MAX_IDLE_PAUSE_MS)) {
+    await finalizePresence(p);
+    return res.status(404).json({ error: "no_timer" });
+  }
   if (p.status === "focus") p.focusSec += Math.min(now - p.lastBeat, BEAT_GAP_CAP_MS) / 1000;
   p.lastBeat = now;
   const st = req.body && req.body.status;
-  if (["focus", "break", "paused"].includes(st)) p.status = st;
-  if (p.focusSec > MAX_SESSION_SEC) { finalizePresence(p).catch(() => {}); return res.status(404).json({ error: "no_timer" }); }
+  if (["focus", "break", "paused"].includes(st)) {
+    if (st === "focus") p.pausedSince = null;
+    else if (!p.pausedSince) p.pausedSince = now;
+    p.status = st;
+  }
+  if (p.focusSec > MAX_SESSION_SEC) { await finalizePresence(p).catch(() => {}); return res.status(404).json({ error: "no_timer" }); }
   res.json({ serverNow: now, timer: presenceView(p) });
-});
+}));
 
 router.post("/timer/stop", auth, wrap(async (req, res) => {
   const p = live.get(req.uid);
@@ -410,6 +450,10 @@ router.get("/leaderboard", auth, wrap(async (req, res) => {
     const g = await StudyGroup.findOne({ _id: req.query.groupId, "members.userId": req.uid }).lean();
     if (!g) return bad(res, "Not a member", 403);
     rows = await leaderboard(day, g.members.map((m) => m.userId), 20, false);
+    if (!g.showTimers) {
+      // Honor group showTimers=false: never leak other members' study totals.
+      rows = rows.filter((r) => r.userId === req.uid);
+    }
   } else {
     rows = await cached("lb:global:" + day, 15000, () => leaderboard(day, null, 20, true));
   }
@@ -429,7 +473,7 @@ router.get("/stats", auth, wrap(async (req, res) => {
   const sessions = await StudySession.find({ userId: req.uid, day: { $gte: start, $lte: days[len - 1] } })
     .select("day subjectId subjectName subjectColor durationSec").lean();
   const p = live.get(req.uid);
-  if (p && Math.floor(p.focusSec) > 0) {
+  if (p && dayKey(new Date(p.startedAt)) === today && Math.floor(p.focusSec) > 0) {
     sessions.push({ day: today, subjectId: p.subjectId, subjectName: p.subjectName, subjectColor: p.subjectColor, durationSec: Math.floor(p.focusSec) });
   }
   const subjKey = (s) => (s.subjectId ? String(s.subjectId) : "none");
@@ -467,10 +511,36 @@ const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const makeCode = () => Array.from(crypto.randomBytes(8)).map((b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join("");
 const GROUP_COLORS = ["#FFD9C2", "#CDEBDD", "#DCD6F7", "#CFE6F5", "#D4F25C"];
 
+const handleOf = (gid, uid) => (uid === "system" ? "system" : security.memberHandle(gid, uid));
+function resolveGroupMemberUid(g, handle) {
+  const h = String(handle || "");
+  if (!h || h === "system") return null;
+  for (const m of (g.members || [])) {
+    if (handleOf(g._id, m.userId) === h) return m.userId;
+  }
+  for (const u of (g.coAdmins || [])) {
+    if (handleOf(g._id, u) === h) return u;
+  }
+  return null;
+}
+
+const _groupLocks = new Map();
+function withGroupLock(gid, fn) {
+  const k = String(gid);
+  const prev = _groupLocks.get(k) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const cleanup = next.finally(() => {
+    if (_groupLocks.get(k) === cleanup) _groupLocks.delete(k);
+  });
+  _groupLocks.set(k, cleanup);
+  return next;
+}
+
 function roleOf(g, uid) {
+  if (!g || !Array.isArray(g.members) || !g.members.some((m) => m.userId === uid)) return null;
   if (g.ownerId === uid) return "admin";
-  if (g.coAdmins.includes(uid)) return "coadmin";
-  return g.members.some((m) => m.userId === uid) ? "member" : null;
+  if (Array.isArray(g.coAdmins) && g.coAdmins.includes(uid)) return "coadmin";
+  return "member";
 }
 const isMod = (role) => role === "admin" || role === "coadmin";
 const rank = { admin: 3, coadmin: 2, member: 1 };
@@ -485,16 +555,17 @@ async function loadGroupFor(req, res) {
 }
 function canSeeCode(g, role) { return isMod(role) || g.joinType === "link"; }
 function groupMeta(g, role) {
+  const pinText = g.pinned && g.pinned.text ? security.open(g.pinned.text) : "";
   return {
     id: String(g._id), name: g.name, color: g.color, role, memberCount: g.members.length,
     joinType: g.joinType, dailyGoalMin: g.dailyGoalMin, showTimers: g.showTimers,
     chatMode: g.chatMode, slowSec: g.slowSec, coAdminCount: g.coAdmins.length, maxCoAdmins: MAX_COADMINS,
-    pinned: g.pinned && g.pinned.text ? { messageId: g.pinned.messageId ? String(g.pinned.messageId) : null, text: g.pinned.text } : null,
+    pinned: pinText ? { messageId: g.pinned.messageId ? String(g.pinned.messageId) : null, text: pinText } : null,
     inviteCode: canSeeCode(g, role) ? g.code : null, inviteLink: canSeeCode(g, role) ? inviteLinkFor(g.code) : null,
   };
 }
 async function postSystem(groupId, text) {
-  await StudyMessage.create({ groupId, userId: "system", name: "", text, kind: "system" });
+  await StudyMessage.create({ groupId, userId: "system", name: "", text: security.seal(text), kind: "system" });
 }
 
 router.get("/groups", auth, wrap(async (req, res) => {
@@ -547,12 +618,18 @@ router.post("/groups/join", auth, wrap(async (req, res) => {
   if (code.length < 6) return bad(res, "Enter a valid invite code");
   const g = await StudyGroup.findOne({ code });
   if (!g) return bad(res, "Invalid invite code", 404);
+  if (Array.isArray(g.kickedUsers) && g.kickedUsers.includes(req.uid)) return bad(res, "You were removed from this group", 403);
   if (g.members.some((m) => m.userId === req.uid)) return res.json({ group: groupMeta(g, roleOf(g, req.uid)), already: true });
-  if (g.members.length >= MAX_GROUP_MEMBERS) return bad(res, "Group is full");
   if ((await StudyGroup.countDocuments({ "members.userId": req.uid })) >= MAX_GROUPS_PER_USER) return bad(res, `You can be in at most ${MAX_GROUPS_PER_USER} groups`);
   const prof = await ensureProfile(req.uid, req.tgName);
-  const r = await StudyGroup.updateOne({ _id: g._id, "members.userId": { $ne: req.uid } }, { $push: { members: { userId: req.uid } } });
-  if (r.modifiedCount) await postSystem(g._id, `${realName(prof)} joined the group`);
+  const persistedMute = g.mutedUsers && typeof g.mutedUsers.get === "function" ? g.mutedUsers.get(req.uid) : (g.mutedUsers && g.mutedUsers[req.uid]);
+  const activeMute = persistedMute && new Date(persistedMute).getTime() > Date.now() ? new Date(persistedMute) : null;
+  const r = await StudyGroup.updateOne(
+    { _id: g._id, "members.userId": { $ne: req.uid }, kickedUsers: { $ne: req.uid }, [`members.${MAX_GROUP_MEMBERS - 1}`]: { $exists: false } },
+    { $push: { members: { userId: req.uid, mutedUntil: activeMute } } }
+  );
+  if (!r.modifiedCount) return bad(res, "Group is full or unavailable");
+  await postSystem(g._id, `${realName(prof)} joined the group`);
   const fresh = await StudyGroup.findById(g._id);
   res.json({ group: groupMeta(fresh, "member") });
 }));
@@ -568,7 +645,7 @@ router.get("/groups/:id", auth, wrap(async (req, res) => {
     const r = roleOf(g, m.userId), pr = profs.get(m.userId), p = live.get(m.userId);
     const isLive = !!p && now - p.lastBeat <= STALE_AFTER_MS;
     const self = m.userId === req.uid;
-    const view = { userId: m.userId, name: realName(pr), role: r, self,
+    const view = { handle: handleOf(g._id, m.userId), name: realName(pr), role: r, self,
       muted: !!(m.mutedUntil && m.mutedUntil > now) };
     // Timers are only shown if the group allows it (you always see your own)
     if (g.showTimers || self) Object.assign(view, {
@@ -611,32 +688,56 @@ router.delete("/groups/:id", auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+router.post("/groups/:id/rotate-code", auth, wrap(async (req, res) => {
+  const ctx = await loadGroupFor(req, res); if (!ctx) return;
+  if (ctx.role !== "admin") return bad(res, "Only the group admin can rotate the invite code", 403);
+  let fresh = null;
+  for (let i = 0; i < 5 && !fresh; i++) {
+    try {
+      fresh = await StudyGroup.findByIdAndUpdate(ctx.g._id, { $set: { code: makeCode() } }, { new: true });
+    } catch (e) { if (!(e && e.code === 11000)) throw e; }
+  }
+  if (!fresh) return bad(res, "Could not rotate code, try again", 500);
+  res.json({ group: groupMeta(fresh, ctx.role) });
+}));
+
 router.post("/groups/:id/leave", auth, wrap(async (req, res) => {
   const ctx = await loadGroupFor(req, res); if (!ctx) return;
-  const { g } = ctx;
-  if (g.members.length === 1) {
-    await Promise.all([StudyGroup.deleteOne({ _id: g._id }), StudyMessage.deleteMany({ groupId: g._id })]);
-    return res.json({ ok: true, deleted: true });
-  }
-  const upd = { $pull: { members: { userId: req.uid }, coAdmins: req.uid } };
-  if (g.ownerId === req.uid) {            // hand the group over: a co-admin first, else the longest-standing member
-    const heir = g.coAdmins.find((u) => u !== req.uid) || g.members.find((m) => m.userId !== req.uid).userId;
-    upd.$set = { ownerId: heir };
-    upd.$pull.coAdmins = { $in: [req.uid, heir] };
-  }
-  await StudyGroup.updateOne({ _id: g._id }, upd);
-  res.json({ ok: true });
+  const result = await withGroupLock(ctx.g._id, async () => {
+    const g = await StudyGroup.findById(ctx.g._id);
+    if (!g || !g.members.some((m) => m.userId === req.uid)) return { ok: true };
+    if (g.members.length === 1) {
+      await Promise.all([StudyGroup.deleteOne({ _id: g._id }), StudyMessage.deleteMany({ groupId: g._id })]);
+      return { ok: true, deleted: true };
+    }
+    const remainingIds = g.members.filter((m) => m.userId !== req.uid).map((m) => m.userId);
+    const upd = { $pull: { members: { userId: req.uid }, coAdmins: req.uid } };
+    if (g.ownerId === req.uid) {
+      const heir = g.coAdmins.find((u) => u !== req.uid && remainingIds.includes(u)) || remainingIds[0];
+      upd.$set = { ownerId: heir };
+      upd.$pull.coAdmins = { $in: [req.uid, heir] };
+    }
+    await StudyGroup.updateOne({ _id: g._id }, upd);
+    return { ok: true };
+  });
+  res.json(result);
 }));
 
 // ── Roles & moderation ──────────────────────────────────────────────────────
 router.post("/groups/:id/coadmins", auth, wrap(async (req, res) => {
   const ctx = await loadGroupFor(req, res); if (!ctx) return;
-  const { g, role } = ctx, target = String((req.body && req.body.userId) || "");
+  const { g, role } = ctx;
   if (role !== "admin") return bad(res, "Only the group admin can appoint co-admins", 403);
-  if (!g.members.some((m) => m.userId === target) || target === g.ownerId) return bad(res, "Pick a group member");
+  const rawRef = String((req.body && (req.body.memberHandle || req.body.userId)) || "");
+  const target = resolveGroupMemberUid(g, rawRef);
+  if (!target || target === g.ownerId) return bad(res, "Pick a group member");
   if (g.coAdmins.includes(target)) return res.json({ ok: true });
-  if (g.coAdmins.length >= MAX_COADMINS) return bad(res, `Max ${MAX_COADMINS} co-admins`);
-  await StudyGroup.updateOne({ _id: g._id }, { $addToSet: { coAdmins: target } });
+  const updated = await StudyGroup.findOneAndUpdate(
+    { _id: g._id, ownerId: req.uid, "members.userId": target, [`coAdmins.${MAX_COADMINS - 1}`]: { $exists: false } },
+    { $addToSet: { coAdmins: target } },
+    { new: true }
+  );
+  if (!updated) return bad(res, `Max ${MAX_COADMINS} co-admins`);
   const pm = await profilesMap([target]);
   await postSystem(g._id, `${realName(pm.get(target))} is now a co-admin`);
   res.json({ ok: true });
@@ -645,7 +746,9 @@ router.post("/groups/:id/coadmins", auth, wrap(async (req, res) => {
 router.delete("/groups/:id/coadmins/:uid", auth, wrap(async (req, res) => {
   const ctx = await loadGroupFor(req, res); if (!ctx) return;
   if (ctx.role !== "admin") return bad(res, "Only the group admin can remove co-admins", 403);
-  await StudyGroup.updateOne({ _id: ctx.g._id }, { $pull: { coAdmins: String(req.params.uid) } });
+  const target = resolveGroupMemberUid(ctx.g, req.params.uid);
+  if (!target) return bad(res, "Member not found", 404);
+  await StudyGroup.updateOne({ _id: ctx.g._id }, { $pull: { coAdmins: target } });
   res.json({ ok: true });
 }));
 
@@ -657,29 +760,41 @@ function canModerate(g, actorRole, targetUid) {
 
 router.post("/groups/:id/members/:uid/mute", auth, wrap(async (req, res) => {
   const ctx = await loadGroupFor(req, res); if (!ctx) return;
-  const { g, role } = ctx, target = String(req.params.uid);
+  const { g, role } = ctx;
+  const target = resolveGroupMemberUid(g, req.params.uid);
+  if (!target) return bad(res, "Member not found", 404);
   if (!canModerate(g, role, target)) return bad(res, "You can't moderate this member", 403);
   const minutes = Math.round(Number(req.body && req.body.minutes));
   if (!(minutes >= 0 && minutes <= 10080)) return bad(res, "Minutes must be 0–10080 (0 = unmute)");
-  await StudyGroup.updateOne({ _id: g._id, "members.userId": target },
-    { $set: { "members.$.mutedUntil": minutes ? new Date(Date.now() + minutes * 60000) : null } });
+  const until = minutes ? new Date(Date.now() + minutes * 60000) : null;
+  const update = until
+    ? { $set: { "members.$.mutedUntil": until, [`mutedUsers.${target}`]: until } }
+    : { $set: { "members.$.mutedUntil": null }, $unset: { [`mutedUsers.${target}`]: "" } };
+  await StudyGroup.updateOne({ _id: g._id, "members.userId": target }, update);
   res.json({ ok: true });
 }));
 
 router.delete("/groups/:id/members/:uid", auth, wrap(async (req, res) => {
   const ctx = await loadGroupFor(req, res); if (!ctx) return;
-  const { g, role } = ctx, target = String(req.params.uid);
+  const { g, role } = ctx;
+  const target = resolveGroupMemberUid(g, req.params.uid);
+  if (!target) return bad(res, "Member not found", 404);
   if (!canModerate(g, role, target)) return bad(res, "You can't remove this member", 403);
-  await StudyGroup.updateOne({ _id: g._id }, { $pull: { members: { userId: target }, coAdmins: target } });
+  const upd = {
+    $pull: { members: { userId: target }, coAdmins: target },
+    $addToSet: { kickedUsers: target },
+  };
+  if (g.joinType === "invite") upd.$set = { code: makeCode() };
+  await StudyGroup.updateOne({ _id: g._id }, upd);
   res.json({ ok: true });
 }));
 
 // ── Chat ────────────────────────────────────────────────────────────────────
 const lastPost = new Map();     // `${groupId}:${uid}` -> ms
 const msgView = (m, g, uid) => ({
-  id: String(m._id), kind: m.kind, mine: m.userId === uid, userId: m.userId, name: m.name,
+  id: String(m._id), kind: m.kind, mine: m.userId === uid, senderHandle: handleOf(g._id, m.userId), name: m.name,
   role: m.kind === "system" ? null : roleOf(g, m.userId), text: m.deleted ? "" : security.open(m.text), deleted: !!m.deleted, at: m.createdAt,
-  reply: m.reply && m.reply.id && !m.deleted ? { id: String(m.reply.id), name: m.reply.name || "", text: m.reply.text || "" } : null,
+  reply: m.reply && m.reply.id && !m.deleted ? { id: String(m.reply.id), name: m.reply.name || "", text: security.open(m.reply.text) } : null,
 });
 
 router.get("/groups/:id/messages", auth, wrap(async (req, res) => {
@@ -690,9 +805,10 @@ router.get("/groups/:id/messages", auth, wrap(async (req, res) => {
   let rows = await StudyMessage.find(q).sort({ _id: req.query.after ? 1 : -1 }).limit(limit).lean();
   if (!req.query.after) rows = rows.reverse();
   const m = ctx.g.members.find((x) => x.userId === req.uid);
+  const pinText = ctx.g.pinned && ctx.g.pinned.text ? security.open(ctx.g.pinned.text) : "";
   res.json({
     items: rows.map((r) => msgView(r, ctx.g, req.uid)),
-    pinned: ctx.g.pinned && ctx.g.pinned.text ? { messageId: ctx.g.pinned.messageId ? String(ctx.g.pinned.messageId) : null, text: ctx.g.pinned.text } : null,
+    pinned: pinText ? { messageId: ctx.g.pinned.messageId ? String(ctx.g.pinned.messageId) : null, text: pinText } : null,
     canPost: !(ctx.g.chatMode === "admins" && !isMod(ctx.role)) && !(m && m.mutedUntil && m.mutedUntil > Date.now()),
     mutedUntil: m && m.mutedUntil && m.mutedUntil > Date.now() ? m.mutedUntil : null,
     chatMode: ctx.g.chatMode, slowSec: ctx.g.slowSec,
@@ -720,9 +836,11 @@ router.post("/groups/:id/messages", auth, wrap(async (req, res) => {
   const rid = req.body && req.body.replyTo;
   if (rid && isId(rid)) {
     const target = await StudyMessage.findOne({ _id: rid, groupId: g._id });
-    if (target && target.kind === "text" && !target.deleted) reply = { id: target._id, name: target.name || "", text: security.open(target.text).slice(0, 100) };
+    if (target && target.kind === "text" && !target.deleted) {
+      reply = { id: target._id, name: target.name || "", text: security.seal(security.open(target.text).slice(0, 100)) };
+    }
   }
-  const m = await StudyMessage.create({ groupId: g._id, userId: req.uid, name: realName(prof), text, ...(reply ? { reply } : {}) });
+  const m = await StudyMessage.create({ groupId: g._id, userId: req.uid, name: realName(prof), text: security.seal(text), ...(reply ? { reply } : {}) });
   res.json({ message: msgView(m.toObject(), g, req.uid) });
 }));
 
@@ -746,8 +864,9 @@ router.post("/groups/:id/pin", auth, wrap(async (req, res) => {
   if (!isId(mid)) return bad(res, "Bad id");
   const m = await StudyMessage.findOne({ _id: mid, groupId: ctx.g._id, deleted: false, kind: "text" });
   if (!m) return bad(res, "Message not found", 404);
-  await StudyGroup.updateOne({ _id: ctx.g._id }, { $set: { pinned: { messageId: m._id, text: security.open(m.text).slice(0, 200) } } });
-  res.json({ ok: true, pinned: { messageId: String(m._id), text: security.open(m.text).slice(0, 200) } });
+  const plainPin = security.open(m.text).slice(0, 200);
+  await StudyGroup.updateOne({ _id: ctx.g._id }, { $set: { pinned: { messageId: m._id, text: security.seal(plainPin) } } });
+  res.json({ ok: true, pinned: { messageId: String(m._id), text: plainPin } });
 }));
 
 router.use("/doubts", doubtRoutes);
@@ -760,7 +879,9 @@ async function flushAll() {
 
 module.exports = router;
 module.exports.setBot = setBot;
+module.exports.setStudyHooks = setStudyHooks;
+module.exports.clearLive = clearLive;
 module.exports.setDoubtHooks = doubtRoutes.setDoubtHooks;
 module.exports.handleDoubtCallback = doubtRoutes.handleReportCallback;
 module.exports.flushAll = flushAll;
-module.exports._test = { verifyInitData, dayKey, addDays, dow, live, roleOf, canModerate, makeCode };
+module.exports._test = { verifyInitData, dayKey, addDays, dow, live, roleOf, canModerate, makeCode, handleOf, resolveGroupMemberUid };

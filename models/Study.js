@@ -85,6 +85,9 @@ const StudyGroup = getModel("StudyGroup", new Schema({
     joinedAt: { type: Date, default: Date.now },
     mutedUntil: { type: Date, default: null },
   }],
+  // Persistent moderation state across leave/rejoin so kicks & active mutes cannot be bypassed
+  kickedUsers: { type: [String], default: [] },
+  mutedUsers: { type: Map, of: Date, default: {} },
   joinType: { type: String, enum: ["invite", "link"], default: "invite" },
   dailyGoalMin: { type: Number, default: 180, min: 0, max: 100000 },
   showTimers: { type: Boolean, default: true },
@@ -101,13 +104,14 @@ const StudyMessage = getModel("StudyMessage", new Schema({
   groupId: { type: Schema.Types.ObjectId, required: true },
   userId: { type: String, required: true },
   name: { type: String, default: "" },
-  text: { type: String, required: true, maxlength: 500 },
+  // Stored ciphertext ("v1:iv:tag:ct") is longer than raw 500-char plaintext
+  text: { type: String, required: true, maxlength: 2000 },
   kind: { type: String, enum: ["text", "system"], default: "text" },
-  // Reply: a snapshot (name + first 100 chars) of the message being answered, so it still shows if that one is deleted
+  // Reply: a snapshot (name + first 100 chars, encrypted at rest) of the message being answered, so it still shows if that one is deleted
   reply: {
     id: { type: Schema.Types.ObjectId, default: null },
     name: { type: String, default: "" },
-    text: { type: String, default: "", maxlength: 100 },
+    text: { type: String, default: "", maxlength: 1000 },
   },
   deleted: { type: Boolean, default: false },
   createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 30 },

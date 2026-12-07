@@ -43,6 +43,35 @@ function refreshBotCommandMenu(userId) {
   Promise.resolve(_syncBotCommandMenu(String(userId))).catch((e) => console.error('Command menu refresh error:', e.message));
 }
 const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch((e) => {
+  console.error("[course]", req.method, req.path, e && e.message);
+  if (!res.headersSent) res.status(e.status || 500).json({ error: e.status ? e.message : "Server error" });
+});
+function areAdsEnabled() {
+  const paused = String(process.env.ADS_PAUSED || "true").toLowerCase() !== "false";
+  const prov = String(process.env.AD_PROVIDER || "adsgram").toLowerCase();
+  return !paused && prov !== "none";
+}
+function isUserBanned(uid) {
+  const s = String(uid || "");
+  if (!s || Number(s) === OWNER_ID) return false;
+  return db.bannedUser.isBanned(s);
+}
+function _isSafePic(v) {
+  if (v == null || v === "") return true;
+  if (typeof v !== "string" || v.length > 1024 * 1024) return false;
+  return /^data:image\/(?:jpeg|jpg|png|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(v) || /^https:\/\//i.test(v);
+}
+function _findLectureInAnyPublicBatch(lectureId) {
+  const lid = String(lectureId || "");
+  if (!lid) return null;
+  for (const b of db.batch.getAll()) {
+    if (b.isPublic !== true) continue;
+    const found = _findLectureInBatch(b, lid);
+    if (found) return { batch: b, lec: found };
+  }
+  return null;
+}
 function formatIST(d) {
   const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true }).formatToParts(d);
   const get = (t) => parts.find((p) => p.type === t).value;
@@ -105,15 +134,13 @@ function hasAdminPower(userId, power) {
   // toggles remain simple without weakening backend authorization.
   if (['content','premium','announcements','coupons'].includes(power)) return perms.includes('adminPanel');
   if (power === 'autoLecture') return perms.includes('adminPanel') && perms.includes('uploadLectures');
-  // Registered sub-admins keep normal admin/viewer exemptions even when all
-  // operational powers are temporarily switched off.
-  if (power === 'bypassRestrictions') return true;
   return false;
 }
 function isAnyAdmin(userId) {
   const n = Number(userId);
   if (n && n === OWNER_ID) return true;
-  return !!getAdminRecord(userId);
+  const rec = getAdminRecord(userId);
+  return !!rec && sanitizePermissions(rec.permissions).length > 0;
 }
 
 // Verified Telegram Mini App user of this request, or null. HMAC check is timing-safe and initData older
@@ -159,7 +186,7 @@ function _denyUnlessSelf(req, res, next, claimedId) {
   if (security.isInternal(req)) return next();
   const u = getVerifiedWebAppUser(req);
   if (!u) return res.status(401).json({ error: 'Unauthorized' });
-  if (String(u.id) === String(claimedId) || isAnyAdmin(u.id)) return next();
+  if (String(u.id) === String(claimedId) || Number(u.id) === OWNER_ID) return next();
   return res.status(403).json({ error: 'Forbidden' });
 }
 router.param('userId', _denyUnlessSelf);
@@ -173,7 +200,7 @@ router.use(function bodyIdentityGuard(req, res, next) {
   if (!claimed.length) return next();
   const u = getVerifiedWebAppUser(req);
   if (!u) return res.status(401).json({ error: 'Unauthorized' });
-  if (claimed.every((c) => String(c) === String(u.id)) || isAnyAdmin(u.id)) return next();
+  if (claimed.every((c) => String(c) === String(u.id)) || Number(u.id) === OWNER_ID) return next();
   return res.status(403).json({ error: 'Forbidden' });
 });
 // Only this server itself (the bot) may call these.
@@ -189,7 +216,7 @@ router.get('/admin/me', (req, res) => {
   const owner = Number(user.id) === OWNER_ID;
   const rec = owner ? null : getAdminRecord(user.id);
   const permissions = owner ? ADMIN_POWER_DEFS.map(p => p.id) : (rec ? sanitizePermissions(rec.permissions) : []);
-  res.json({ isOwner: owner, isAdmin: owner || !!rec, permissions });
+  res.json({ isOwner: owner, isAdmin: owner || permissions.length > 0, permissions });
 });
 
 // Owner-only admin manager. The owner cannot be removed or downgraded here.
@@ -235,7 +262,16 @@ router.delete('/admins/:uid', verifyOwner, (req, res) => {
   res.json({ success: true });
 });
 
-// ── Helper: strip premium links ───────────────────────────────────────────────
+// ── Helper: strip premium & coming-soon links ─────────────────────────────────
+function _maskLecForStudent(l, locked) {
+  if (l.comingSoon) return { ...l, link: '', notes: '' };
+  if (locked && !l.isDemo) return { ...l, link: '', notes: '' };
+  return {
+    ...l,
+    link: _isBotRef(l.link) ? BOT_CODE_MASK : (l.link || ''),
+    notes: _isBotRef(l.notes) ? BOT_CODE_MASK : (l.notes || ''),
+  };
+}
 function stripPremiumLinks(b) {
   return {
     ...b,
@@ -243,21 +279,16 @@ function stripPremiumLinks(b) {
       ...s,
       chapters: (s.chapters||[]).map(c => ({
         ...c,
-        lectures: (c.lectures||[]).map(l => ({ ...l, link: l.isDemo ? l.link : '', notes: l.isDemo ? l.notes : '' })),
+        lectures: (c.lectures||[]).map(l => _maskLecForStudent(l, true)),
         units: (c.units||[]).map(u => ({
           ...u,
-          lectures: (u.lectures||[]).map(l => ({ ...l, link: l.isDemo ? l.link : '', notes: l.isDemo ? l.notes : '' }))
+          lectures: (u.lectures||[]).map(l => _maskLecForStudent(l, true))
         }))
       }))
     }))
   };
 }
 
-// ── Helper: what a student is allowed to see of a batch ──────────────────────────
-// • premiumUsers (every paying student's Telegram id) is never sent: the client only learns "am I in it".
-// • Bot codes of lectures/notes are replaced by a marker (the bot-link is resolved on the server by
-//   POST /lectures/send), so codes cannot be copied from the network tab and shared. Demo lectures stay real
-//   (they are public on purpose) and external notes links (Drive etc.) are not codes, so they stay.
 const BOT_CODE_MASK = 'srv0';
 function _isBotRef(v) {
   v = String(v == null ? '' : v).trim();
@@ -266,11 +297,23 @@ function _isBotRef(v) {
 }
 function publicBatchView(b, userId) {
   const entitled = !b.isPremium || hasPremiumAccess(userId, b);
-  const base = JSON.parse(JSON.stringify(entitled ? b : stripPremiumLinks(b)));
+  const raw = JSON.parse(JSON.stringify(b));
+  const base = {
+    ...raw,
+    subjects: (raw.subjects||[]).map(s => ({
+      ...s,
+      chapters: (s.chapters||[]).map(c => ({
+        ...c,
+        lectures: (c.lectures||[]).map(l => _maskLecForStudent(l, !entitled)),
+        units: (c.units||[]).map(u => ({
+          ...u,
+          lectures: (u.lectures||[]).map(l => _maskLecForStudent(l, !entitled))
+        }))
+      }))
+    }))
+  };
   const mine = (b.premiumUsers || []).map(String).includes(String(userId));
   base.premiumUsers = mine ? [String(userId)] : [];
-  // stripPremiumLinks already set link='' and notes='' for locked premium lectures.
-  // Entitled users (free or premium-paid) see real codes; the bot has its own access check.
   return base;
 }
 
@@ -456,27 +499,23 @@ async function autoDeleteLecture({ batchId, subjectId, chapterId, unitId, lectur
 
 // ── Batches ───────────────────────────────────────────────────────────────────
 
-router.get("/batches", async (req, res) => {
-  try {
-    // Admins get the FULL unfiltered data (they edit it). Students must be logged in, only see PUBLISHED batches
-    // and get premium links stripped unless they have access (see publicBatchView).
-    if (isAdminRequest(req)) return res.json(db.batch.getAll());
-    const userId = getRequestUserId(req);
-    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
-    res.json(db.batch.getAll().filter(b => b.isPublic === true).map(b => publicBatchView(b, userId)));
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+router.get("/batches", wrap(async (req, res) => {
+  if (isAdminRequest(req)) return res.json(db.batch.getAll());
+  const userId = getRequestUserId(req);
+  if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+  if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
+  res.json(db.batch.getAll().filter(b => b.isPublic === true).map(b => publicBatchView(b, userId)));
+}));
 
-router.get("/batches/:bid", async (req, res) => {
-  try {
-    const b = db.batch.getOne(req.params.bid);
-    if (isAdminRequest(req)) return b ? res.json(b) : res.status(404).json({ error: "Not found" });
-    const userId = getRequestUserId(req);
-    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
-    if (!b || b.isPublic !== true) return res.status(404).json({ error: "Not found" });
-    res.json(publicBatchView(b, userId));
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+router.get("/batches/:bid", wrap(async (req, res) => {
+  const b = db.batch.getOne(req.params.bid);
+  if (isAdminRequest(req)) return b ? res.json(b) : res.status(404).json({ error: "Not found" });
+  const userId = getRequestUserId(req);
+  if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+  if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
+  if (!b || b.isPublic !== true) return res.status(404).json({ error: "Not found" });
+  res.json(publicBatchView(b, userId));
+}));
 
 router.post("/batches/migrate-publish", verifyAdmin, async (req, res) => {
   try {
@@ -488,15 +527,22 @@ router.post("/batches/migrate-publish", verifyAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.post("/batches", verifyAdmin, async (req, res) => {
-  try {
-    const count = db.batch.count();
-    // Write to MongoDB first (gets real _id)
-    const batch = await Batch.create({ name: req.body.name, pic: req.body.pic||"", description: req.body.description||"", order: count, isPublic: false, isPremium: req.body.isPremium===true, premiumUsers: [], price: req.body.price ? Number(req.body.price) : 0, rewardEligible: req.body.rewardEligible !== false, redeemCost24h: (req.body.redeemCost24h !== undefined && req.body.redeemCost24h !== null) ? Number(req.body.redeemCost24h) : null, redeemCost7d: (req.body.redeemCost7d !== undefined && req.body.redeemCost7d !== null) ? Number(req.body.redeemCost7d) : null });
-    db.batch.upsert(batch.toObject());
-    res.json(batch);
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+router.post("/batches", verifyAdmin, wrap(async (req, res) => {
+  const name = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+  if (!name) return res.status(400).json({ error: 'Valid batch name required' });
+  if (!_isSafePic(req.body.pic || '')) return res.status(400).json({ error: 'Invalid batch picture (must be HTTPS URL or base64 image under 1MB)' });
+  const price = req.body.price !== undefined && req.body.price !== null && req.body.price !== '' ? Number(req.body.price) : 0;
+  if (!Number.isFinite(price) || price < 0 || price > 1000000) return res.status(400).json({ error: 'Invalid batch price' });
+  const r24 = (req.body.redeemCost24h !== undefined && req.body.redeemCost24h !== null && req.body.redeemCost24h !== '') ? Math.round(Number(req.body.redeemCost24h)) : null;
+  const r7d = (req.body.redeemCost7d !== undefined && req.body.redeemCost7d !== null && req.body.redeemCost7d !== '') ? Math.round(Number(req.body.redeemCost7d)) : null;
+  if ((r24 !== null && (!Number.isFinite(r24) || r24 < 1)) || (r7d !== null && (!Number.isFinite(r7d) || r7d < 1))) {
+    return res.status(400).json({ error: 'Redeem costs must be >= 1' });
+  }
+  const count = db.batch.count();
+  const batch = await Batch.create({ name, pic: req.body.pic||"", description: typeof req.body.description === 'string' ? req.body.description.slice(0, 1000) : "", order: count, isPublic: false, isPremium: req.body.isPremium===true, premiumUsers: [], price, rewardEligible: req.body.rewardEligible !== false, redeemCost24h: r24, redeemCost7d: r7d });
+  db.batch.upsert(batch.toObject());
+  res.json(batch);
+}));
 
 router.patch("/batches/:bid/publish", verifyAdmin, async (req, res) => {
   try {
@@ -517,23 +563,40 @@ router.delete("/batches/:bid", verifyAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.patch("/batches/:bid/edit", verifyAdmin, async (req, res) => {
-  try {
-    const batch = await Batch.findById(req.params.bid);
-    if (!batch) return res.status(404).json({ error: "Batch not found" });
-    if (req.body.name) batch.name = req.body.name;
-    if (req.body.description !== undefined) batch.description = req.body.description;
-    if (req.body.isPremium !== undefined) batch.isPremium = req.body.isPremium;
-    if (req.body.rewardEligible !== undefined) batch.rewardEligible = req.body.rewardEligible !== false;
-    if (req.body.redeemCost24h !== undefined) batch.redeemCost24h = (req.body.redeemCost24h === null || req.body.redeemCost24h === '') ? null : Number(req.body.redeemCost24h);
-    if (req.body.redeemCost7d !== undefined) batch.redeemCost7d = (req.body.redeemCost7d === null || req.body.redeemCost7d === '') ? null : Number(req.body.redeemCost7d);
-    if (req.body.price !== undefined) batch.price = Number(req.body.price)||0;
-    if (req.body.pic !== undefined) batch.pic = req.body.pic;
-    await batch.save();
-    db.batch.upsert(batch.toObject());
-    res.json(batch);
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+router.patch("/batches/:bid/edit", verifyAdmin, wrap(async (req, res) => {
+  const batch = await Batch.findById(req.params.bid);
+  if (!batch) return res.status(404).json({ error: "Batch not found" });
+  if (req.body.name !== undefined) {
+    const nm = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+    if (!nm) return res.status(400).json({ error: "Valid batch name required" });
+    batch.name = nm;
+  }
+  if (req.body.description !== undefined) batch.description = String(req.body.description || '').slice(0, 1000);
+  if (req.body.isPremium !== undefined) batch.isPremium = !!req.body.isPremium;
+  if (req.body.rewardEligible !== undefined) batch.rewardEligible = req.body.rewardEligible !== false;
+  if (req.body.redeemCost24h !== undefined) {
+    const c = (req.body.redeemCost24h === null || req.body.redeemCost24h === '') ? null : Math.round(Number(req.body.redeemCost24h));
+    if (c !== null && (!Number.isFinite(c) || c < 1)) return res.status(400).json({ error: "redeemCost24h must be >= 1" });
+    batch.redeemCost24h = c;
+  }
+  if (req.body.redeemCost7d !== undefined) {
+    const c = (req.body.redeemCost7d === null || req.body.redeemCost7d === '') ? null : Math.round(Number(req.body.redeemCost7d));
+    if (c !== null && (!Number.isFinite(c) || c < 1)) return res.status(400).json({ error: "redeemCost7d must be >= 1" });
+    batch.redeemCost7d = c;
+  }
+  if (req.body.price !== undefined) {
+    const p = Number(req.body.price);
+    if (!Number.isFinite(p) || p < 0 || p > 1000000) return res.status(400).json({ error: "Invalid price" });
+    batch.price = p;
+  }
+  if (req.body.pic !== undefined) {
+    if (!_isSafePic(req.body.pic)) return res.status(400).json({ error: "Invalid batch picture" });
+    batch.pic = req.body.pic || '';
+  }
+  await batch.save();
+  db.batch.upsert(batch.toObject());
+  res.json(batch);
+}));
 
 // ── Premium Users ─────────────────────────────────────────────────────────────
 
@@ -569,22 +632,21 @@ router.delete("/batches/:bid/premium-users/:uid", verifyPower('premium'), async 
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.get("/batches/:bid/premium-check/:userId", async (req, res) => {
-  try {
-    const b = db.batch.getOne(req.params.bid);
-    if (!b) return res.status(404).json({ error: "Batch not found" });
-    const userId = String(req.params.userId);
-    const isPermanent = (b.premiumUsers||[]).includes(userId);
-    const rewardAccess = db.batchRewardAccess.findOne(userId, String(b._id));
-    const rewardActive = !!rewardAccess && rewardAccess.expiresAt > new Date();
-    res.json({
-      hasAccess: isPermanent || rewardActive,
-      isPremium: b.isPremium===true,
-      isPermanent,
-      rewardAccessExpiresAt: rewardActive ? rewardAccess.expiresAt : null,
-    });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+router.get("/batches/:bid/premium-check/:userId", wrap(async (req, res) => {
+  const userId = String(req.params.userId);
+  if (isUserBanned(userId)) return res.status(403).json({ error: "Account banned" });
+  const b = db.batch.getOne(req.params.bid);
+  if (!b || (b.isPublic !== true && !isAdminRequest(req))) return res.status(404).json({ error: "Batch not found" });
+  const isPermanent = (b.premiumUsers||[]).includes(userId);
+  const rewardAccess = db.batchRewardAccess.findOne(userId, String(b._id));
+  const rewardActive = !!rewardAccess && rewardAccess.expiresAt > new Date();
+  res.json({
+    hasAccess: isPermanent || rewardActive,
+    isPremium: b.isPremium===true,
+    isPermanent,
+    rewardAccessExpiresAt: rewardActive ? rewardAccess.expiresAt : null,
+  });
+}));
 
 // ── Subjects ──────────────────────────────────────────────────────────────────
 
@@ -1009,66 +1071,65 @@ const Access = mongoose.model("Access", accessSchema);
 
 router.get("/access/:userId", (req, res) => {
   try {
+    if (isUserBanned(req.params.userId)) return res.status(403).json({ error: "Account banned" });
     const record = db.access.findOne(req.params.userId);
     const today = new Date().toISOString().slice(0, 10);
     const claimsToday = (record && record.claimDay === today) ? (record.claimsToday||0) : 0;
     const claimsLeft = Math.max(0, 3 - claimsToday);
     if (!record || record.expiresAt < new Date()) return res.json({ hasAccess: false, expiresAt: null, claimsToday, claimsLeft });
     res.json({ hasAccess: true, expiresAt: record.expiresAt, claimsToday, claimsLeft });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: "Server error" }); }
 });
 
-router.post("/access/token/:userId", async (req, res) => {
-  try {
-    const userId = req.params.userId;
-    const today = new Date().toISOString().slice(0, 10);
-    const existing = db.access.findOne(userId);
-    const claimsToday = (existing && existing.claimDay === today) ? (existing.claimsToday||0) : 0;
-    if (claimsToday >= 3) return res.status(429).json({ error: "Aaj ke 3 claims ho gaye! Kal wapas aao.", claimsToday: 3, claimsLeft: 0 });
+router.post("/access/token/:userId", wrap(async (req, res) => {
+  const userId = req.params.userId;
+  if (isUserBanned(userId)) return res.status(403).json({ error: "Account banned" });
+  if (!areAdsEnabled()) return res.status(403).json({ error: "Rewarded ads are currently paused." });
+  const today = new Date().toISOString().slice(0, 10);
+  const existing = db.access.findOne(userId);
+  const claimsToday = (existing && existing.claimDay === today) ? (existing.claimsToday||0) : 0;
+  if (claimsToday >= 3) return res.status(429).json({ error: "Aaj ke 3 claims ho gaye! Kal wapas aao.", claimsToday: 3, claimsLeft: 0 });
 
-    db.adToken.deleteByUser(userId);
-    await AdToken.deleteMany({ userId });
+  db.adToken.deleteByUser(userId);
+  await AdToken.deleteMany({ userId });
 
-    const token = crypto.randomBytes(32).toString("hex");
-    const tokenExpiry = new Date(Date.now() + 10 * 60 * 1000);
-    const id = db.generateId();
-    db.adToken.create({ id, userId, token, issuedAt: new Date(), expiresAt: tokenExpiry });
-    // MongoDB backup
-    AdToken.create({ userId, token, expiresAt: tokenExpiry }).catch(() => {});
-    res.json({ token, claimsToday, claimsLeft: 3 - claimsToday });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+  const token = crypto.randomBytes(32).toString("hex");
+  const tokenExpiry = new Date(Date.now() + 10 * 60 * 1000);
+  const id = db.generateId();
+  db.adToken.create({ id, userId, token, issuedAt: new Date(), expiresAt: tokenExpiry });
+  AdToken.create({ userId, token, expiresAt: tokenExpiry }).catch(() => {});
+  res.json({ token, claimsToday, claimsLeft: 3 - claimsToday });
+}));
 
-router.post("/access/claim/:userId", async (req, res) => {
-  try {
-    const userId = req.params.userId;
-    const { token } = req.body;
-    if (!token) return res.status(400).json({ error: "Token required" });
+router.post("/access/claim/:userId", wrap(async (req, res) => {
+  const userId = req.params.userId;
+  if (isUserBanned(userId)) return res.status(403).json({ error: "Account banned" });
+  if (!areAdsEnabled()) return res.status(403).json({ error: "Rewarded ads are currently paused." });
+  const { token } = req.body || {};
+  if (!token || typeof token !== "string") return res.status(400).json({ error: "Token required" });
 
-    const record = db.adToken.findOne({ userId, token });
-    if (!record) return res.status(403).json({ error: "Invalid or expired token. Please watch the ad again." });
-    if (record.expiresAt < new Date()) return res.status(403).json({ error: "Token expired. Please watch the ad again." });
-    const elapsed = (Date.now() - new Date(record.issuedAt)) / 1000;
-    if (elapsed < 10) return res.status(403).json({ error: "You skipped the ad too soon! Please watch it fully (at least 10 seconds) to unlock your reward." });
+  const record = db.adToken.findOne({ userId, token });
+  if (!record) return res.status(403).json({ error: "Invalid or expired token. Please watch the ad again." });
+  if (record.expiresAt < new Date()) return res.status(403).json({ error: "Token expired. Please watch the ad again." });
+  const elapsed = (Date.now() - new Date(record.issuedAt)) / 1000;
+  if (elapsed < 10) return res.status(403).json({ error: "You skipped the ad too soon! Please watch it fully (at least 10 seconds) to unlock your reward." });
 
-    const today = new Date().toISOString().slice(0, 10);
-    const existing = db.access.findOne(userId);
-    const claimsToday = (existing && existing.claimDay === today) ? (existing.claimsToday||0) : 0;
-    if (claimsToday >= 3) { db.adToken.deleteById(record.id); return res.status(429).json({ error: "Aaj ke 3 claims ho gaye! Kal wapas aao." }); }
+  const today = new Date().toISOString().slice(0, 10);
+  const existing = db.access.findOne(userId);
+  const claimsToday = (existing && existing.claimDay === today) ? (existing.claimsToday||0) : 0;
+  if (claimsToday >= 3) { db.adToken.deleteById(record.id); return res.status(429).json({ error: "Aaj ke 3 claims ho gaye! Kal wapas aao." }); }
 
-    db.adToken.deleteById(record.id);
-    AdToken.deleteOne({ userId, token }).catch(() => {});
+  db.adToken.deleteById(record.id);
+  AdToken.deleteOne({ userId, token }).catch(() => {});
 
-    const baseTime = (existing && existing.expiresAt > new Date()) ? existing.expiresAt : new Date();
-    const expiresAt = new Date(baseTime.getTime() + 8 * 60 * 60 * 1000);
-    const newClaimsToday = claimsToday + 1;
+  const baseTime = (existing && existing.expiresAt > new Date()) ? existing.expiresAt : new Date();
+  const expiresAt = new Date(baseTime.getTime() + 8 * 60 * 60 * 1000);
+  const newClaimsToday = claimsToday + 1;
 
-    db.access.upsert({ userId, expiresAt, claimsToday: newClaimsToday, claimDay: today });
-    // MongoDB backup
-    Access.findOneAndUpdate({ userId }, { userId, expiresAt, claimsToday: newClaimsToday, claimDay: today }, { upsert: true }).catch(() => {});
-    res.json({ hasAccess: true, expiresAt, claimsToday: newClaimsToday, claimsLeft: 3 - newClaimsToday });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+  db.access.upsert({ userId, expiresAt, claimsToday: newClaimsToday, claimDay: today });
+  Access.findOneAndUpdate({ userId }, { userId, expiresAt, claimsToday: newClaimsToday, claimDay: today }, { upsert: true }).catch(() => {});
+  res.json({ hasAccess: true, expiresAt, claimsToday: newClaimsToday, claimsLeft: 3 - newClaimsToday });
+}));
 
 // ── Referrals ─────────────────────────────────────────────────────────────────
 
@@ -1079,9 +1140,10 @@ const Referral = mongoose.model('Referral', referralSchema);
 
 router.get('/refer/stats/:userId', (req, res) => {
   try {
+    if (isUserBanned(req.params.userId)) return res.status(403).json({ error: 'Account banned' });
     const { referrals, spent, points } = getPointsBreakdown(req.params.userId);
     res.json({ referrals, spent, points });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 router.post('/refer/record', requireInternal, async (req, res) => {
@@ -1223,12 +1285,12 @@ function notifyOwnerOfRedemption({ userId, rewardType, catalogEntry, batchDoc, p
     const expiryStr = new Date(expiresAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
 
     let text = `🎁 <b>Reward Redeemed!</b>\n\n` +
-      `👤 <b>User:</b> ${displayName}${usernameStr}\n` +
-      `🆔 <b>ID:</b> <code>${userId}</code>\n` +
-      `🎯 <b>Reward:</b> ${catalogEntry.label}\n` +
+      `👤 <b>User:</b> ${esc(displayName)}${esc(usernameStr)}\n` +
+      `🆔 <b>ID:</b> <code>${esc(userId)}</code>\n` +
+      `🎯 <b>Reward:</b> ${esc(catalogEntry.label)}\n` +
       `⭐ <b>Points Spent:</b> ${pointsCost} (Balance left: ${pointsRemaining})\n`;
-    if (batchDoc) text += `🎓 <b>Batch:</b> ${batchDoc.name}\n`;
-    text += `⏳ <b>Access Until:</b> ${expiryStr}`;
+    if (batchDoc) text += `🎓 <b>Batch:</b> ${esc(batchDoc.name)}\n`;
+    text += `⏳ <b>Access Until:</b> ${esc(expiryStr)}`;
 
     fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
       method: 'POST',
@@ -1242,6 +1304,7 @@ function notifyOwnerOfRedemption({ userId, rewardType, catalogEntry, batchDoc, p
 router.get('/rewards/summary/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
+    if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
     const { referrals, spent, points } = getPointsBreakdown(userId);
 
     const accessRecord = db.access.findOne(userId);
@@ -1253,9 +1316,6 @@ router.get('/rewards/summary/:userId', (req, res) => {
     const activeBatchRewards = db.batchRewardAccess.listActiveByUser(userId)
       .map(r => ({ batchId: r.batchId, batchName: r.batchName, expiresAt: r.expiresAt }));
 
-    // Referral-based Ads-Free reward — separate "currency" from points above,
-    // eligibility is purely floor(referrals / 5) minus however many they've
-    // already redeemed this way (never re-derived from points/spent).
     const referralAdsFreeRedeemed = db.rewardRedemption.countByTypeForUser(userId, 'referralAdsFree');
     const referralAdsFree = {
       referralsPerReward: REFERRALS_PER_ADSFREE_WEEK,
@@ -1265,73 +1325,74 @@ router.get('/rewards/summary/:userId', (req, res) => {
     };
 
     res.json({ referrals, spent, points, accessPass, activeBatchRewards, referralAdsFree, catalog: REWARD_CATALOG });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // POST — redeem one "5 referrals -> 1 week Ads-Free" reward. Pure referral-
 // count based, costs zero points (separate from REWARD_CATALOG/points above).
-router.post('/rewards/redeem-referral-adsfree', async (req, res) => {
+router.post('/rewards/redeem-referral-adsfree', wrap(async (req, res) => {
+  const { userId } = req.body || {};
+  if (!userId) return res.status(400).json({ error: 'userId required' });
+  if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
+  if (!_grantAdsFreeAccess) return res.status(500).json({ error: 'Ads-Free grant is not wired up yet — restart the server.' });
+
+  const referrals = db.referral.countByReferrer(userId);
+  const alreadyRedeemed = db.rewardRedemption.countByTypeForUser(userId, 'referralAdsFree');
+  const available = Math.floor(referrals / REFERRALS_PER_ADSFREE_WEEK) - alreadyRedeemed;
+  if (available < 1) {
+    const needed = REFERRALS_PER_ADSFREE_WEEK - (referrals % REFERRALS_PER_ADSFREE_WEEK || REFERRALS_PER_ADSFREE_WEEK);
+    return res.status(400).json({
+      error: `Abhi eligible nahi ho. Har ${REFERRALS_PER_ADSFREE_WEEK} referrals pe 1 week Ads-Free milta hai — ${needed} aur referral chahiye.`,
+      referrals, available: 0,
+    });
+  }
+
+  const redeemedAt = new Date();
+  const id = db.generateId();
+  db.rewardRedemption.insert({
+    id, userId, rewardType: 'referralAdsFree', batchId: null, batchName: '',
+    pointsCost: 0, redeemedAt, expiresAt: redeemedAt,
+  });
+
+  let expiresAt;
   try {
-    const { userId } = req.body;
-    if (!userId) return res.status(400).json({ error: 'userId required' });
-    if (!_grantAdsFreeAccess) return res.status(500).json({ error: 'Ads-Free grant is not wired up yet — restart the server.' });
-
-    // ── Critical section: no `await` between the eligibility check and the
-    // ledger insert, so two rapid clicks can't both pass the check and double-
-    // redeem the same batch of 5 referrals. Same pattern as /rewards/redeem.
-    const referrals = db.referral.countByReferrer(userId);
-    const alreadyRedeemed = db.rewardRedemption.countByTypeForUser(userId, 'referralAdsFree');
-    const available = Math.floor(referrals / REFERRALS_PER_ADSFREE_WEEK) - alreadyRedeemed;
-    if (available < 1) {
-      const needed = REFERRALS_PER_ADSFREE_WEEK - (referrals % REFERRALS_PER_ADSFREE_WEEK || REFERRALS_PER_ADSFREE_WEEK);
-      return res.status(400).json({
-        error: `Abhi eligible nahi ho. Har ${REFERRALS_PER_ADSFREE_WEEK} referrals pe 1 week Ads-Free milta hai — ${needed} aur referral chahiye.`,
-        referrals, available: 0,
-      });
-    }
-
-    const redeemedAt = new Date();
-    const id = db.generateId();
-    db.rewardRedemption.insert({
-      id, userId, rewardType: 'referralAdsFree', batchId: null, batchName: '',
-      pointsCost: 0, redeemedAt, expiresAt: redeemedAt, // placeholder; real expiry is the Ads-Free subscription's own, set below
+    expiresAt = await _grantAdsFreeAccess(userId, REFERRAL_ADSFREE_DAYS, `refads:${id}`);
+  } catch (grantErr) {
+    try { db.getDb().prepare(`DELETE FROM reward_redemptions WHERE id=?`).run(id); } catch (_) {}
+    throw grantErr;
+  }
+  if (_notifyFreeAdsFreeGrant) {
+    _notifyFreeAdsFreeGrant({
+      userId,
+      days: REFERRAL_ADSFREE_DAYS,
+      expiresAt,
+      source: `Referral Reward (${REFERRALS_PER_ADSFREE_WEEK} referrals)`,
     });
-    // ── End critical section ─────────────────────────────────────────────
+  }
 
-    const expiresAt = await _grantAdsFreeAccess(userId, REFERRAL_ADSFREE_DAYS);
-    if (_notifyFreeAdsFreeGrant) {
-      _notifyFreeAdsFreeGrant({
-        userId,
-        days: REFERRAL_ADSFREE_DAYS,
-        expiresAt,
-        source: `Referral Reward (${REFERRALS_PER_ADSFREE_WEEK} referrals)`,
-      });
-    }
+  RewardRedemption.create({
+    _id: id, userId, rewardType: 'referralAdsFree', batchId: null, batchName: '',
+    pointsCost: 0, redeemedAt, expiresAt: expiresAt || redeemedAt,
+  }).catch(() => {});
+  notifyOwnerOfRedemption({
+    userId, rewardType: 'referralAdsFree',
+    catalogEntry: { label: `${REFERRAL_ADSFREE_DAYS} Day Ads-Free (referral reward)` },
+    batchDoc: null, pointsCost: 0, pointsRemaining: getSpendablePoints(userId), expiresAt,
+  });
 
-    RewardRedemption.create({
-      userId, rewardType: 'referralAdsFree', batchId: null, batchName: '',
-      pointsCost: 0, redeemedAt, expiresAt: redeemedAt,
-    }).catch(() => {});
-    notifyOwnerOfRedemption({
-      userId, rewardType: 'referralAdsFree',
-      catalogEntry: { label: `${REFERRAL_ADSFREE_DAYS} Day Ads-Free (referral reward)` },
-      batchDoc: null, pointsCost: 0, pointsRemaining: getSpendablePoints(userId), expiresAt,
-    });
-
-    res.json({ success: true, redemptionId: id, rewardType: 'referralAdsFree', daysGranted: REFERRAL_ADSFREE_DAYS, adsFreeExpiresAt: expiresAt, referrals });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+  res.json({ success: true, redemptionId: id, rewardType: 'referralAdsFree', daysGranted: REFERRAL_ADSFREE_DAYS, adsFreeExpiresAt: expiresAt, referrals });
+}));
 
 // GET eligible batches — the picker list shown when redeeming a batch-based reward.
-// Excludes batches the user already permanently owns (no point wasting points on those).
 router.get('/rewards/eligible-batches/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
+    if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
     const all = db.batch.getAll();
     const eligible = all
       .filter(b => b.isPremium === true && b.isPublic === true)
-      .filter(b => b.rewardEligible !== false) // admin has excluded this batch from the points-redeem picker
-      .filter(b => !((b.premiumUsers || []).includes(userId))) // already owned permanently — skip
+      .filter(b => b.rewardEligible !== false)
+      .filter(b => !((b.premiumUsers || []).includes(userId)))
       .map(b => {
         const active = db.batchRewardAccess.findOne(userId, String(b._id));
         return {
@@ -1346,116 +1407,107 @@ router.get('/rewards/eligible-batches/:userId', (req, res) => {
         };
       });
     res.json({ batches: eligible });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // POST redeem — the actual "spend points" action
-router.post('/rewards/redeem', async (req, res) => {
-  try {
-    const { userId, rewardType, batchId } = req.body;
-    if (!userId) return res.status(400).json({ error: 'userId required' });
-    const catalogEntry = REWARD_CATALOG[rewardType];
-    if (!catalogEntry) return res.status(400).json({ error: 'Invalid reward type' });
+router.post('/rewards/redeem', wrap(async (req, res) => {
+  const { userId, rewardType, batchId } = req.body || {};
+  if (!userId) return res.status(400).json({ error: 'userId required' });
+  if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
+  const catalogEntry = REWARD_CATALOG[rewardType];
+  if (!catalogEntry) return res.status(400).json({ error: 'Invalid reward type' });
 
-    let batchDoc = null;
-    if (rewardType === 'batch24h' || rewardType === 'batch7d') {
-      if (!batchId) return res.status(400).json({ error: 'Please select a batch' });
-      batchDoc = db.batch.getOne(batchId);
-      if (!batchDoc || batchDoc.isPublic !== true) return res.status(404).json({ error: 'Batch not found' });
-      if (batchDoc.isPremium !== true) return res.status(400).json({ error: 'This batch is not a premium batch' });
-      if (batchDoc.rewardEligible === false) return res.status(400).json({ error: 'Yeh batch points se redeem nahi ho sakta.' });
-      if ((batchDoc.premiumUsers || []).includes(userId)) {
-        return res.status(400).json({ error: 'Aapke paas already is batch ka full access hai!' });
-      }
+  let batchDoc = null;
+  if (rewardType === 'batch24h' || rewardType === 'batch7d') {
+    if (!batchId) return res.status(400).json({ error: 'Please select a batch' });
+    batchDoc = db.batch.getOne(batchId);
+    if (!batchDoc || batchDoc.isPublic !== true) return res.status(404).json({ error: 'Batch not found' });
+    if (batchDoc.isPremium !== true) return res.status(400).json({ error: 'This batch is not a premium batch' });
+    if (batchDoc.rewardEligible === false) return res.status(400).json({ error: 'Yeh batch points se redeem nahi ho sakta.' });
+    if ((batchDoc.premiumUsers || []).includes(userId)) {
+      return res.status(400).json({ error: 'Aapke paas already is batch ka full access hai!' });
     }
+  }
 
-    // Effective cost: a batch's own redeemCost24h/redeemCost7d override, when set,
-    // takes priority over the site-wide REWARD_CATALOG default for that tier.
-    let cost = catalogEntry.cost;
-    if (batchDoc) {
-      const override = rewardType === 'batch7d' ? batchDoc.redeemCost7d : batchDoc.redeemCost24h;
-      if (override !== undefined && override !== null) cost = override;
-    }
+  let cost = catalogEntry.cost;
+  if (batchDoc) {
+    const override = rewardType === 'batch7d' ? batchDoc.redeemCost7d : batchDoc.redeemCost24h;
+    if (override !== undefined && override !== null) cost = Number(override);
+  }
+  if (!Number.isFinite(cost) || cost <= 0) return res.status(400).json({ error: 'Invalid reward cost configuration' });
 
-    // ── Critical section: everything below is synchronous SQLite work with no
-    // `await` in between, so Node's single-threaded event loop guarantees no
-    // other request can interleave here — this is what prevents double-spending
-    // points from two rapid clicks / concurrent requests. ──────────────────────
-    const spendable = getSpendablePoints(userId);
-    if (spendable < cost) {
-      return res.status(400).json({ error: `Not enough points! Need ${cost}, you have ${spendable}.`, required: cost, available: spendable });
-    }
+  const spendable = getSpendablePoints(userId);
+  if (spendable < cost) {
+    return res.status(400).json({ error: `Not enough points! Need ${cost}, you have ${spendable}.`, required: cost, available: spendable });
+  }
 
-    let expiresAt;
-    const redeemedAt = new Date();
-    const runGrant = db.getDb().transaction(() => {
-      if (rewardType === 'accessPass') {
-        const existing = db.access.findOne(userId);
-        const baseTime = (existing && existing.expiresAt > redeemedAt) ? existing.expiresAt : redeemedAt;
-        expiresAt = new Date(baseTime.getTime() + catalogEntry.durationMs);
-        // Preserve existing ad-claim counters untouched — this reward is independent of the daily ad-claim cap
-        db.access.upsert({
-          userId, expiresAt,
-          claimsToday: existing ? existing.claimsToday : 0,
-          claimDay: existing ? existing.claimDay : '',
-        });
-      } else {
-        const existing = db.batchRewardAccess.findOne(userId, String(batchId));
-        const baseTime = (existing && existing.expiresAt > redeemedAt) ? existing.expiresAt : redeemedAt;
-        expiresAt = new Date(baseTime.getTime() + catalogEntry.durationMs);
-        db.batchRewardAccess.upsert({ userId, batchId: String(batchId), batchName: batchDoc.name, expiresAt, grantedAt: redeemedAt });
-      }
-
-      // Ledger entry — inserting this row IS the "spend"; balance is always derived, never stored directly
-      const id = db.generateId();
-      db.rewardRedemption.insert({
-        id, userId, rewardType,
-        batchId: batchDoc ? String(batchId) : null,
-        batchName: batchDoc ? batchDoc.name : '',
-        pointsCost: cost, redeemedAt, expiresAt,
-      });
-      return id;
-    });
-    const redemptionId = runGrant();
-    // ── End critical section ───────────────────────────────────────────────────
-
-    // MongoDB backup — fire and forget, matches existing codebase convention
-    RewardRedemption.create({
-      userId, rewardType, batchId: batchDoc ? String(batchId) : null,
-      batchName: batchDoc ? batchDoc.name : '', pointsCost: cost, redeemedAt, expiresAt,
-    }).catch(() => {});
+  let expiresAt;
+  const redeemedAt = new Date();
+  const runGrant = db.getDb().transaction(() => {
     if (rewardType === 'accessPass') {
-      const rec = db.access.findOne(userId);
-      Access.findOneAndUpdate({ userId }, { userId, expiresAt: rec.expiresAt, claimsToday: rec.claimsToday, claimDay: rec.claimDay }, { upsert: true }).catch(() => {});
+      const existing = db.access.findOne(userId);
+      const baseTime = (existing && existing.expiresAt > redeemedAt) ? existing.expiresAt : redeemedAt;
+      expiresAt = new Date(baseTime.getTime() + catalogEntry.durationMs);
+      db.access.upsert({
+        userId, expiresAt,
+        claimsToday: existing ? existing.claimsToday : 0,
+        claimDay: existing ? existing.claimDay : '',
+      });
     } else {
-      BatchRewardAccess.findOneAndUpdate({ userId, batchId: String(batchId) }, { userId, batchId: String(batchId), batchName: batchDoc.name, expiresAt, grantedAt: redeemedAt }, { upsert: true }).catch(() => {});
+      const existing = db.batchRewardAccess.findOne(userId, String(batchId));
+      const baseTime = (existing && existing.expiresAt > redeemedAt) ? existing.expiresAt : redeemedAt;
+      expiresAt = new Date(baseTime.getTime() + catalogEntry.durationMs);
+      db.batchRewardAccess.upsert({ userId, batchId: String(batchId), batchName: batchDoc.name, expiresAt, grantedAt: redeemedAt });
     }
-    notifyOwnerOfRedemption({
-      userId, rewardType, catalogEntry, batchDoc,
-      pointsCost: cost, pointsRemaining: spendable - cost, expiresAt,
-    });
 
-    res.json({
-      success: true,
-      redemptionId,
-      rewardType,
-      label: catalogEntry.label,
-      pointsSpent: cost,
-      pointsRemaining: spendable - cost,
-      expiresAt,
+    const id = db.generateId();
+    db.rewardRedemption.insert({
+      id, userId, rewardType,
       batchId: batchDoc ? String(batchId) : null,
-      batchName: batchDoc ? batchDoc.name : null,
+      batchName: batchDoc ? batchDoc.name : '',
+      pointsCost: cost, redeemedAt, expiresAt,
     });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+    return id;
+  });
+  const redemptionId = runGrant();
+
+  RewardRedemption.create({
+    _id: redemptionId, userId, rewardType, batchId: batchDoc ? String(batchId) : null,
+    batchName: batchDoc ? batchDoc.name : '', pointsCost: cost, redeemedAt, expiresAt,
+  }).catch(() => {});
+  if (rewardType === 'accessPass') {
+    const rec = db.access.findOne(userId);
+    Access.findOneAndUpdate({ userId }, { userId, expiresAt: rec.expiresAt, claimsToday: rec.claimsToday, claimDay: rec.claimDay }, { upsert: true }).catch(() => {});
+  } else {
+    BatchRewardAccess.findOneAndUpdate({ userId, batchId: String(batchId) }, { userId, batchId: String(batchId), batchName: batchDoc.name, expiresAt, grantedAt: redeemedAt }, { upsert: true }).catch(() => {});
+  }
+  notifyOwnerOfRedemption({
+    userId, rewardType, catalogEntry, batchDoc,
+    pointsCost: cost, pointsRemaining: spendable - cost, expiresAt,
+  });
+
+  res.json({
+    success: true,
+    redemptionId,
+    rewardType,
+    label: catalogEntry.label,
+    pointsSpent: cost,
+    pointsRemaining: spendable - cost,
+    expiresAt,
+    batchId: batchDoc ? String(batchId) : null,
+    batchName: batchDoc ? batchDoc.name : null,
+  });
+}));
 
 // GET redemption history — powers a "My Redeemed Rewards" list in the UI
 router.get('/rewards/history/:userId', (req, res) => {
   try {
+    if (isUserBanned(req.params.userId)) return res.status(403).json({ error: 'Account banned' });
     const limit = Math.min(50, parseInt(req.query.limit) || 20);
     const history = db.rewardRedemption.history(req.params.userId, limit);
     res.json({ history });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // ── Spin & Earn ───────────────────────────────────────────────────────────────
@@ -1501,21 +1553,25 @@ function getSpinStatus(userId) {
 
 // GET status — powers the Earn tab's UI (spins left, cooldown countdown, spin button enabled/disabled)
 router.get('/spin/status/:userId', (req, res) => {
-  try { res.json(getSpinStatus(req.params.userId)); }
-  catch (e) { res.status(500).json({ error: e.message }); }
+  try {
+    if (isUserBanned(req.params.userId)) return res.status(403).json({ error: 'Account banned' });
+    res.json(getSpinStatus(req.params.userId));
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // POST token — issued right before the ad plays; must be redeemed via /spin/claim afterwards
 router.post('/spin/token/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
+    if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
+    if (!areAdsEnabled()) return res.status(403).json({ error: 'Rewarded ads are currently paused.' });
     const status = getSpinStatus(userId);
     if (!status.canSpin) {
       if (status.spinsLeft <= 0) return res.status(429).json({ error: `Aaj ke saare ${status.maxSpins} spins ho gaye! Kal wapas aao.`, ...status });
       return res.status(429).json({ error: `Thoda ruko! Agla spin ${Math.ceil(status.cooldownRemainingMs / 1000)}s mein.`, ...status });
     }
 
-    db.spinToken.deleteByUser(userId); // one live spin-token per user at a time, same as adToken
+    db.spinToken.deleteByUser(userId);
 
     const token = crypto.randomBytes(32).toString('hex');
     const issuedAt = new Date();
@@ -1523,7 +1579,7 @@ router.post('/spin/token/:userId', (req, res) => {
     db.spinToken.create({ id: db.generateId(), userId, token, issuedAt, expiresAt });
 
     res.json({ token });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // POST claim — verifies the ad was actually watched (min elapsed time, same as access/claim),
@@ -1532,8 +1588,10 @@ router.post('/spin/token/:userId', (req, res) => {
 router.post('/spin/claim/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
-    const { token } = req.body;
-    if (!token) return res.status(400).json({ error: 'Token required' });
+    if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
+    if (!areAdsEnabled()) return res.status(403).json({ error: 'Rewarded ads are currently paused.' });
+    const { token } = req.body || {};
+    if (!token || typeof token !== 'string') return res.status(400).json({ error: 'Token required' });
 
     const record = db.spinToken.findOne({ userId, token });
     if (!record) return res.status(403).json({ error: 'Invalid or expired spin. Please try again.' });
@@ -1541,9 +1599,6 @@ router.post('/spin/claim/:userId', (req, res) => {
     const elapsed = (Date.now() - record.issuedAt.getTime()) / 1000;
     if (elapsed < SPIN_AD_WATCH_SECONDS) return res.status(403).json({ error: 'You skipped the ad too soon! Please watch it fully (at least 10 seconds) to get your spin.' });
 
-    // ── Critical section: everything below is synchronous, no await in between,
-    // so no concurrent request can double-spend this spin (same reasoning as
-    // the reward-redeem endpoint's critical section). ─────────────────────────
     const status = getSpinStatus(userId);
     if (!status.canSpin) {
       db.spinToken.deleteById(record.id);
@@ -1553,16 +1608,16 @@ router.post('/spin/claim/:userId', (req, res) => {
 
     db.spinToken.deleteById(record.id);
 
-    const pointsWon = 1 + Math.floor(Math.random() * 5); // uniform 1-5, decided server-side only
+    const pointsWon = 1 + crypto.randomInt(5); // CSPRNG uniform 1-5, decided server-side only
     const spunAt = new Date();
-    db.spinHistory.insert({ id: db.generateId(), userId, pointsWon, spunAt });
-    // ── End critical section ───────────────────────────────────────────────────
+    const spinId = db.generateId();
+    db.spinHistory.insert({ id: spinId, userId, pointsWon, spunAt });
 
-    SpinHistory.create({ userId, pointsWon, spunAt }).catch(() => {}); // Mongo backup, fire-and-forget
+    SpinHistory.create({ _id: spinId, userId, pointsWon, spunAt }).catch(() => {});
 
     const newStatus = getSpinStatus(userId);
     res.json({ pointsWon, ...newStatus });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // ── Watched Lectures ────────────────────────────────────────────────────────────
@@ -1598,22 +1653,39 @@ const GiveawayInvite = mongoose.models.GiveawayInvite || mongoose.model('Giveawa
 
 function _giveawayName(u) { if (!u) return null; return u.username ? `@${u.username}` : (u.firstName || `User ${u.userId}`); }
 
-// Called the first time a user ever marks any lecture watched. Confirms their
-// pending invite (if any) so the inviter's giveaway count only goes up once
-// there's real engagement, not just a /start tap — this is what keeps fake
-// "joined but never used the bot" referrals from counting.
+async function _isJoinedAllForceChannels(userId) {
+  const channels = getForceJoinChannels();
+  if (!channels.length) return true;
+  if (!BOT_TOKEN) return false;
+  for (const ch of channels) {
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(ch.id)}&user_id=${encodeURIComponent(userId)}`, { signal: AbortSignal.timeout(8000) });
+      const d = await r.json();
+      const status = d && d.result && d.result.status;
+      if (!['member', 'administrator', 'creator'].includes(status)) return false;
+    } catch (_) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function confirmGiveawayInviteOnFirstWatch(userId) {
   try {
+    if (isUserBanned(userId)) return;
+    if (!(await _isJoinedAllForceChannels(userId))) return;
     const Giveaway = mongoose.model('Giveaway');
     const GiveawayParticipant = mongoose.model('GiveawayParticipant');
     const User = mongoose.model('User');
     const giveaway = await Giveaway.findOne({ status: 'active' }).sort({ startedAt: -1 });
     if (!giveaway) return;
     const inviteeNum = Number(userId);
-    const invite = await GiveawayInvite.findOne({ giveawayId: giveaway._id, inviteeId: inviteeNum, status: 'pending' });
+    const invite = await GiveawayInvite.findOneAndUpdate(
+      { giveawayId: giveaway._id, inviteeId: inviteeNum, status: 'pending' },
+      { $set: { status: 'confirmed', confirmedAt: new Date() } },
+      { new: true }
+    );
     if (!invite) return;
-    invite.status = 'confirmed'; invite.confirmedAt = new Date();
-    await invite.save();
     const participant = await GiveawayParticipant.findOneAndUpdate(
       { giveawayId: giveaway._id, userId: invite.inviterId },
       { $inc: { invites: 1 } },
@@ -1621,11 +1693,11 @@ async function confirmGiveawayInviteOnFirstWatch(userId) {
     );
     if (!participant || !_bot) return;
     const inviteeUser = await User.findOne({ userId: String(inviteeNum) }).catch(() => null);
-    const inviteeName = _giveawayName(inviteeUser) || `User ${inviteeNum}`;
+    const inviteeName = esc(_giveawayName(inviteeUser) || `User ${inviteeNum}`);
     _bot.sendMessage(invite.inviterId, `✅ <b>Referral Confirmed</b>\n\n${inviteeName} has watched their first lecture — this referral is now confirmed.\nUpdated Confirmed Invites: <b>${participant.invites}</b>`, { parse_mode: 'HTML' }).catch(() => {});
     if (OWNER_ID) {
       const inviterUser = await User.findOne({ userId: String(invite.inviterId) }).catch(() => null);
-      const inviterName = _giveawayName(inviterUser) || `User ${invite.inviterId}`;
+      const inviterName = esc(_giveawayName(inviterUser) || `User ${invite.inviterId}`);
       _bot.sendMessage(OWNER_ID, `📈 <b>Giveaway — Referral Confirmed</b>\n\nInviter: ${inviterName} (<code>${invite.inviterId}</code>)\nInvitee: ${inviteeName} (<code>${inviteeNum}</code>)\nInviter's updated invite count: <b>${participant.invites}</b>`, { parse_mode: 'HTML' }).catch(() => {});
     }
   } catch (e) { console.error('Giveaway confirm error:', e.message); }
@@ -1728,10 +1800,20 @@ function sendMultiAccountAlert(deviceAccounts, browserAccounts, ipAccounts) {
 // POST — called once per app session. The persistent random ID is the strongest
 // browser-installation signal. A separate hashed browser/environment fingerprint
 // is stored as supporting evidence and is never treated as proof by itself.
+const _lastDeviceCheckAt = new Map();
 router.post('/device-check', (req, res) => {
   try {
     const userId = getRequestUserId(req);
     if (!userId) return res.json({ ok: false });
+    if (isUserBanned(userId)) return res.status(403).json({ ok: false, error: 'Account banned' });
+
+    const now = Date.now();
+    const prev = _lastDeviceCheckAt.get(userId) || 0;
+    if (now - prev < 60 * 1000) return res.json({ ok: true, deduped: true });
+    _lastDeviceCheckAt.set(userId, now);
+    if (_lastDeviceCheckAt.size > 5000) {
+      for (const [k, t] of _lastDeviceCheckAt) if (now - t > 600000) _lastDeviceCheckAt.delete(k);
+    }
 
     const rawDeviceId = String(req.body?.fingerprint || '').slice(0, 128);
     const deviceId = /^dev2_[A-Za-z0-9_-]{16,120}$/.test(rawDeviceId) ? rawDeviceId : '';
@@ -1739,8 +1821,6 @@ router.post('/device-check', (req, res) => {
     const rawBrowserFp = String(req.body?.browserFingerprint || '').slice(0, 128);
     const browserFingerprint = /^bfp2_[A-Za-z0-9_-]{8,120}$/.test(rawBrowserFp) ? rawBrowserFp : '';
 
-    // req.ip resolves the real client IP from X-Forwarded-For because
-    // server.js sets app.set('trust proxy', true).
     const ip = String(req.ip || req.connection?.remoteAddress || '').slice(0, 64);
     const u = db.user.findOne(userId);
     checkMultiAccount(userId, deviceId, browserFingerprint, ip, { id: userId, username: u?.username, first_name: u?.firstName });
@@ -1777,29 +1857,33 @@ router.get('/adblock-exempt/me', (req, res) => {
 // GET — full list of lectureIds this user has marked watched
 router.get('/watched/:userId', (req, res) => {
   try {
+    if (isUserBanned(req.params.userId)) return res.status(403).json({ error: 'Account banned' });
     const watched = db.watchedLecture.listByUser(req.params.userId);
     res.json({ watched });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // POST — mark or unmark a single lecture as watched
 router.post('/watched/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
-    const { lectureId, watched } = req.body;
-    if (!lectureId) return res.status(400).json({ error: 'lectureId required' });
+    if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
+    const { lectureId, watched } = req.body || {};
+    if (!lectureId || typeof lectureId !== 'string') return res.status(400).json({ error: 'lectureId required' });
 
     if (watched === false) {
       db.watchedLecture.unmark(userId, lectureId);
       WatchedLecture.deleteOne({ userId, lectureId }).catch(() => {});
     } else {
+      const found = _findLectureInAnyPublicBatch(lectureId);
+      if (!found) return res.status(400).json({ error: 'Invalid or unknown lectureId' });
       const hadWatchedBefore = db.watchedLecture.listByUser(userId).length > 0;
       db.watchedLecture.mark(userId, lectureId);
       WatchedLecture.updateOne({ userId, lectureId }, { userId, lectureId, watchedAt: new Date() }, { upsert: true }).catch(() => {});
       if (!hadWatchedBefore) confirmGiveawayInviteOnFirstWatch(userId);
     }
     res.json({ success: true, lectureId, watched: watched !== false });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // GET — giveaway status for the webapp: whether one is live, and if this user
@@ -1863,31 +1947,40 @@ async function getChannelInfo(chatId, botToken) {
 // Image proxy: the channel photo URL contains the bot token so it must never be sent to the
 // browser. Instead the client requests /api/channel-photo?id=<chatId> and we fetch from Telegram
 // server-side, then pipe the bytes back with a strict content-type. The bot token stays on the server.
-router.get('/channel-photo', async (req, res) => {
+router.get('/channel-photo', wrap(async (req, res) => {
   const chatId = String(req.query.id || '').trim();
   if (!chatId) return res.status(400).json({ error: 'Missing id' });
+  const allowedIds = new Set(getForceJoinChannels().map(c => c.id));
+  if (!allowedIds.has(chatId)) return res.status(404).json({ error: 'No photo' });
   const TOKEN = process.env.BOT_TOKEN;
   if (!TOKEN) return res.status(503).json({ error: 'Not configured' });
-  try {
-    const cached = _channelInfoCache.get(chatId);
-    const url = cached && cached._photoUrl;
-    if (!url) return res.status(404).json({ error: 'No photo' });
-    const r = await fetch(url);
-    if (!r.ok) return res.status(502).json({ error: 'Upstream error' });
-    const ct = r.headers.get('content-type') || 'image/jpeg';
-    // only allow actual image types through
-    if (!/^image\/(jpeg|png|gif|webp)/.test(ct)) return res.status(415).json({ error: 'Not an image' });
-    res.set('Content-Type', ct);
+  const cached = _channelInfoCache.get(chatId);
+  if (cached && cached._photoBuf && cached._photoCt) {
+    res.set('Content-Type', cached._photoCt);
     res.set('Cache-Control', 'public, max-age=600');
     res.set('X-Content-Type-Options', 'nosniff');
-    const buf = Buffer.from(await r.arrayBuffer());
-    res.send(buf);
-  } catch (e) { res.status(500).json({ error: 'Proxy error' }); }
-});
+    return res.send(cached._photoBuf);
+  }
+  const url = cached && cached._photoUrl;
+  if (!url) return res.status(404).json({ error: 'No photo' });
+  const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) return res.status(502).json({ error: 'Upstream error' });
+  const ct = String(r.headers.get('content-type') || 'image/jpeg').trim();
+  if (!/^image\/(jpeg|png|gif|webp)(?:;|$)/i.test(ct)) return res.status(415).json({ error: 'Not an image' });
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (buf.length > 2 * 1024 * 1024) return res.status(502).json({ error: 'Upstream image too large' });
+  cached._photoBuf = buf;
+  cached._photoCt = ct;
+  res.set('Content-Type', ct);
+  res.set('Cache-Control', 'public, max-age=600');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.send(buf);
+}));
 
-router.post('/force-join/check', async (req, res) => {
-  const { userId } = req.body;
+router.post('/force-join/check', wrap(async (req, res) => {
+  const { userId } = req.body || {};
   if (!userId) return res.status(400).json({ error: 'userId required' });
+  if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
   const channels = getForceJoinChannels();
   if (!channels.length) return res.json({ allJoined: true, channels: [] });
   const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -1903,36 +1996,42 @@ router.post('/force-join/check', async (req, res) => {
     return { id: ch.id, name: ch.name !== ('Channel '+(channels.indexOf(ch)+1)) ? ch.name : (info.title||ch.name), link: ch.link||info.redirectLink||null, photoUrl: proxyPhoto, joined, status: status||'not_member' };
   }));
   res.json({ allJoined: results.every(c => c.joined), channels: results });
-});
+}));
 
 // ── Auto-Lecture ──────────────────────────────────────────────────────────────
 
 router.get('/auto-lecture/status', verifyPower('autoLecture'), (req, res) => { res.json(autoLectureSession); });
 
-router.post('/auto-lecture/start', verifyPower('autoLecture'), async (req, res) => {
-  const { batchId, subjectId, chapterId, unitId, batchName, subjectName, chapterName, unitName } = req.body;
+router.post('/auto-lecture/start', verifyPower('autoLecture'), wrap(async (req, res) => {
+  const { batchId, subjectId, chapterId, unitId, batchName, subjectName, chapterName, unitName, force } = req.body || {};
   if (!batchId || !subjectId || !chapterId) return res.status(400).json({ error: 'batchId, subjectId, chapterId required' });
-  try {
-    const batchData = db.batch.getOne(batchId);
-    const subj = batchData && (batchData.subjects||[]).find(s => String(s._id)===subjectId);
-    const chap = subj && (subj.chapters||[]).find(c => String(c._id)===chapterId);
-    if (!chap) return res.status(404).json({ error: 'Chapter not found' });
-    let existingCount = unitId ? ((chap.units||[]).find(u => String(u._id)===unitId)?.lectures||[]).length : (chap.lectures||[]).length;
-    // lastLectureId always resets to null on a fresh start — otherwise a PDF
-    // sent before any video in this new session could attach itself to a
-    // stale lecture left over from a previous session/chapter.
-    Object.assign(autoLectureSession, { active: true, batchId, subjectId, chapterId, unitId: unitId||null, lectureCount: existingCount, batchName: batchName||'', subjectName: subjectName||'', chapterName: chapterName||'', unitName: unitName||'', lastLectureId: null, lastActionType: null });
-    await _saveAutoSession();
-    res.json({ success: true, session: autoLectureSession });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+  const actorId = String(req.tgUser.id);
+  if (!force && autoLectureSession.active && autoLectureSession.startedBy && autoLectureSession.startedBy !== actorId) {
+    return res.status(409).json({ error: 'Another admin already has an active Auto-Lecture session. Stop it first or confirm takeover.' });
+  }
+  const batchData = db.batch.getOne(batchId);
+  const subj = batchData && (batchData.subjects||[]).find(s => String(s._id)===subjectId);
+  const chap = subj && (subj.chapters||[]).find(c => String(c._id)===chapterId);
+  if (!chap) return res.status(404).json({ error: 'Chapter not found' });
+  let existingCount = 0;
+  if (unitId) {
+    const unitObj = (chap.units||[]).find(u => String(u._id)===unitId);
+    if (!unitObj) return res.status(404).json({ error: 'Unit not found' });
+    existingCount = (unitObj.lectures||[]).length;
+  } else {
+    existingCount = (chap.lectures||[]).length;
+  }
+  Object.assign(autoLectureSession, { active: true, startedBy: actorId, batchId, subjectId, chapterId, unitId: unitId||null, lectureCount: existingCount, batchName: batchName||'', subjectName: subjectName||'', chapterName: chapterName||'', unitName: unitName||'', lastLectureId: null, lastActionType: null });
+  await _saveAutoSession();
+  res.json({ success: true, session: autoLectureSession });
+}));
 
-router.post('/auto-lecture/stop', verifyPower('autoLecture'), async (req, res) => {
+router.post('/auto-lecture/stop', verifyPower('autoLecture'), wrap(async (req, res) => {
   const totalAdded = autoLectureSession.lectureCount;
-  Object.assign(autoLectureSession, { active: false, batchId: null, subjectId: null, chapterId: null, unitId: null, lectureCount: 0, batchName: '', subjectName: '', chapterName: '', unitName: '', lastLectureId: null, lastActionType: null });
+  Object.assign(autoLectureSession, { active: false, startedBy: null, batchId: null, subjectId: null, chapterId: null, unitId: null, lectureCount: 0, batchName: '', subjectName: '', chapterName: '', unitName: '', lastLectureId: null, lastActionType: null });
   await _saveAutoSession();
   res.json({ success: true, totalAdded });
-});
+}));
 
 router.autoLectureSession = autoLectureSession;
 router.autoAddLecture = autoAddLecture;
@@ -2055,52 +2154,57 @@ router.get('/coupons', verifyPower('coupons'), (req, res) => {
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.post('/coupons', verifyPower('coupons'), async (req, res) => {
+router.post('/coupons', verifyPower('coupons'), wrap(async (req, res) => {
+  const { code, discountPct, expiresAt, isActive, batchIds } = req.body || {};
+  const cleanCode = typeof code === 'string' ? code.toUpperCase().trim() : '';
+  const pct = Number(discountPct);
+  const expDate = expiresAt ? new Date(expiresAt) : null;
+  if (!cleanCode || cleanCode.length > 40) return res.status(400).json({ error: 'Valid coupon code required' });
+  if (!Number.isFinite(pct) || pct < 1 || pct > 99) return res.status(400).json({ error: 'discountPct must be 1–99' });
+  if (!expDate || Number.isNaN(expDate.getTime())) return res.status(400).json({ error: 'Valid expiresAt date required' });
   try {
-    const { code, discountPct, expiresAt, isActive, batchIds } = req.body;
-    if (!code || !discountPct || !expiresAt) return res.status(400).json({ error: 'code, discountPct, expiresAt required' });
-    // Write to MongoDB to get _id
-    const c = await Coupon.create({ code: code.toUpperCase().trim(), discountPct: Number(discountPct), expiresAt: new Date(expiresAt), isActive: isActive!==false, batchIds: Array.isArray(batchIds) ? batchIds.filter(Boolean) : [] });
+    const c = await Coupon.create({ code: cleanCode, discountPct: Math.round(pct), expiresAt: expDate, isActive: isActive!==false, batchIds: Array.isArray(batchIds) ? batchIds.filter(Boolean).map(String) : [] });
     db.coupon.insert({ id: String(c._id), code: c.code, discountPct: c.discountPct, expiresAt: c.expiresAt, isActive: c.isActive, batchIds: c.batchIds, createdAt: c.createdAt });
     res.json(db.coupon.findById(String(c._id)));
   } catch (e) {
     if (e.code === 11000) return res.status(400).json({ error: 'Coupon code already exists' });
-    res.status(500).json({ error: e.message });
+    throw e;
   }
-});
+}));
 
-router.delete('/coupons/:id', verifyPower('coupons'), async (req, res) => {
-  try {
-    await Coupon.findByIdAndDelete(req.params.id);
-    db.coupon.delete(req.params.id);
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+router.delete('/coupons/:id', verifyPower('coupons'), wrap(async (req, res) => {
+  await Coupon.findByIdAndDelete(req.params.id);
+  db.coupon.delete(req.params.id);
+  res.json({ success: true });
+}));
 
-router.patch('/coupons/:id/toggle', verifyPower('coupons'), async (req, res) => {
-  try {
-    const c = db.coupon.toggle(req.params.id);
-    if (!c) return res.status(404).json({ error: 'Not found' });
-    // MongoDB backup
-    Coupon.findByIdAndUpdate(req.params.id, { isActive: c.isActive }).catch(() => {});
-    res.json(c);
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+router.patch('/coupons/:id/toggle', verifyPower('coupons'), wrap(async (req, res) => {
+  const c = db.coupon.toggle(req.params.id);
+  if (!c) return res.status(404).json({ error: 'Not found' });
+  Coupon.findByIdAndUpdate(req.params.id, { isActive: c.isActive }).catch(() => {});
+  res.json(c);
+}));
 
 router.post('/coupons/validate', (req, res) => {
-  if (!getVerifiedWebAppUser(req)) return res.status(401).json({ error: 'Please open this from the EduBot Mini App.' });
+  const tg = getVerifiedWebAppUser(req);
+  if (!tg) return res.status(401).json({ error: 'Please open this from the EduBot Mini App.' });
+  if (isUserBanned(tg.id)) return res.status(403).json({ error: 'Account banned' });
   try {
-    const { code, batchId } = req.body;
-    if (!code) return res.status(400).json({ error: 'code required' });
+    const { code, batchId } = req.body || {};
+    if (typeof code !== 'string' || !code.trim() || code.length > 64) return res.status(400).json({ error: 'Valid code required' });
     const coupon = db.coupon.findByCode(code);
     if (!coupon) return res.status(404).json({ error: 'Invalid coupon code' });
     if (!coupon.isActive) return res.status(400).json({ error: 'Coupon is inactive' });
     if (coupon.expiresAt < new Date()) return res.status(400).json({ error: 'Coupon has expired' });
+    if (batchId) {
+      const b = db.batch.getOne(String(batchId));
+      if (!b || (b.isPublic !== true && !isAdminRequest(req))) return res.status(404).json({ error: 'Batch not found' });
+    }
     if (coupon.batchIds && coupon.batchIds.length > 0) {
       if (!batchId || !coupon.batchIds.includes(String(batchId))) return res.status(400).json({ error: 'This coupon is not valid for this batch' });
     }
     res.json({ valid: true, discountPct: coupon.discountPct, code: coupon.code });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 
@@ -2147,25 +2251,25 @@ function _findLectureInBatch(batch, lectureId) {
   return null;
 }
 
-router.post('/lectures/send', async (req, res) => {
-  try {
-    const userId = getRequestUserId(req);
-    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
-    if (!_botUsername) return res.status(503).json({ error: 'Bot not ready, try again in a moment' });
+router.post('/lectures/send', wrap(async (req, res) => {
+  const userId = getRequestUserId(req);
+  if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+  if (isUserBanned(userId)) return res.status(403).json({ error: 'Account banned' });
+  if (!_botUsername) return res.status(503).json({ error: 'Bot not ready, try again in a moment' });
 
-    const now = Date.now();
-    const hits = (_multiSendHits.get(userId) || []).filter((t) => now - t < 60000);
-    if (hits.length >= 10) return res.status(429).json({ error: 'Too many requests. Wait a minute.' });
-    hits.push(now); _multiSendHits.set(userId, hits);
+  const now = Date.now();
+  const hits = (_multiSendHits.get(userId) || []).filter((t) => now - t < 60000);
+  if (hits.length >= 10) return res.status(429).json({ error: 'Too many requests. Wait a minute.' });
+  hits.push(now); _multiSendHits.set(userId, hits);
 
-    const { batchId, items } = req.body || {};
-    if (!batchId || !Array.isArray(items) || !items.length) return res.status(400).json({ error: 'Nothing selected' });
-    if (items.length > MULTI_SEND_MAX_ITEMS) return res.status(400).json({ error: `Select at most ${MULTI_SEND_MAX_ITEMS} items at once` });
+  const { batchId, items } = req.body || {};
+  if (!batchId || !Array.isArray(items) || !items.length) return res.status(400).json({ error: 'Nothing selected' });
+  if (items.length > MULTI_SEND_MAX_ITEMS) return res.status(400).json({ error: `Select at most ${MULTI_SEND_MAX_ITEMS} items at once` });
 
-    const batch = db.batch.getOne(String(batchId));
-    if (!batch) return res.status(404).json({ error: 'Batch not found' });
-    const admin = isAdminRequest(req);
-    const entitled = admin || !batch.isPremium || hasPremiumAccess(userId, batch);
+  const batch = db.batch.getOne(String(batchId));
+  const admin = isAdminRequest(req);
+  if (!batch || (batch.isPublic !== true && !admin)) return res.status(404).json({ error: 'Batch not found' });
+  const entitled = admin || !batch.isPremium || hasPremiumAccess(userId, batch);
 
     const files = [], skipped = [], external = [], seen = new Set();
     const pushRecord = (rec) => { const k = rec.id || rec._id || rec.code || rec.file_id; if (k && seen.has(k)) return false; if (k) seen.add(k); files.push(rec); return true; };
@@ -2225,11 +2329,7 @@ router.post('/lectures/send', async (req, res) => {
     db.bulkBatch.create({ id: db.generateId(), batch_code: batchCode, user_id: 'ms_' + userId, files });
     res.json({ link: `https://t.me/${_botUsername}?start=${batchCode}`, count: files.length, videos, replaces, max,
       remaining: remaining == null ? null : remaining - videos, skipped, external });
-  } catch (e) {
-    console.error('lectures/send error:', e.message);
-    res.status(500).json({ error: 'Could not prepare your files' });
-  }
-});
+}));
 
 // Temporary multi-send batches are only needed for a few minutes: purge after 24h.
 const _multiPurge = setInterval(() => {
@@ -2252,5 +2352,6 @@ module.exports.getSpinStatus = getSpinStatus;
 module.exports.getSpinDailyLimit = getSpinDailyLimit;
 module.exports.hasAdminPower = hasAdminPower;
 module.exports.isAnyAdmin = isAnyAdmin;
+module.exports.hasPremiumAccess = hasPremiumAccess;
 module.exports.ADMIN_POWER_DEFS = ADMIN_POWER_DEFS;
 module.exports.buildStatsSnapshot = buildStatsSnapshot;

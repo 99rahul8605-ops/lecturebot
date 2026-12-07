@@ -1,6 +1,11 @@
-self.options = {
-    "domain": "3nbf4.com",
-    "zoneId": 11544916
-}
-self.lary = ""
-importScripts('https://3nbf4.com/act/files/service-worker.min.js?r=sw')
+// Self-unregistering worker: removes any stale third-party SW registration safely.
+self.addEventListener('install', function () { self.skipWaiting(); });
+self.addEventListener('activate', function (e) {
+  e.waitUntil(
+    self.registration.unregister().then(function () {
+      return self.clients.matchAll({ type: 'window' });
+    }).then(function (clients) {
+      clients.forEach(function (c) { c.navigate(c.url); });
+    }).catch(function () {})
+  );
+});

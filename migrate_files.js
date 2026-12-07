@@ -144,7 +144,9 @@ async function main() {
       Object.assign(job.rec, patch);
     } else {
       Object.assign(job.batch.files[job.idx], patch);
+      await BulkBatch.updateOne({ _id: job.batch._id }, { $set: { files: job.batch.files } });
     }
+    usedChannelIds.add(Number(channelMsgId));
     Object.assign(job.file, patch);
   }
 
@@ -228,7 +230,7 @@ async function main() {
         candidates = (byName.get(k) || []).filter(c => !consumed.has(c.channel_msg_id));
         if (candidates.length === 1) method = "unique filename+type";
       }
-      if (method) {
+      if (method && candidates.length === 1 && !usedChannelIds.has(Number(candidates[0].channel_msg_id))) {
         const cf = candidates[0];
         await persist(job, cf, cf.channel_msg_id);
         consumed.add(cf.channel_msg_id);

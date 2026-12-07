@@ -23,13 +23,17 @@
     });
   }
   function openExternal(url) {
-    url = String(url).trim();
-    if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+    url = String(url == null ? '' : url).trim();
+    if (!url) return;
+    if (!/^https?:\/\//i.test(url)) {
+      if (/^[a-z0-9.-]+\.[a-z]{2,}(?:\/|$)/i.test(url)) url = 'https://' + url;
+      else { if (typeof toast === 'function') toast('Unsafe or invalid link!', 'error'); return; }
+    }
     if (typeof openLecLink === 'function') openLecLink(url, 'notes'); else openLink(url, 'notes');
   }
   var P = { bid: null, lectures: [], sel: { lecture: {}, notes: {} }, type: 'lecture', sending: false };
 
-  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function hasLecture(l) { return !l.comingSoon && !!l.link; }
   function hasNotes(l) { return !l.comingSoon && !!l.notes; }
   // The bot keeps at most N lecture videos in a chat (the next one deletes the oldest) and N/day, so more than N

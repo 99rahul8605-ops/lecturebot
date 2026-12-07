@@ -4,8 +4,13 @@ MONGO_URI=mongodb+srv://username:password@cluster.mongodb.net/edu_bot?retryWrite
 WEB_URL=https://your-edu-app.onrender.com
 OWNER_ID=123456789
 STORAGE_CHANNEL_ID=-1003296779450
-# Separate private Telegram channel ID for Study tab Doubt Community image uploads (optional unless image doubts are used; kept separate from lecture STORAGE_CHANNEL_ID).
+# Private channel ID for Doubt Community image uploads (kept separate from lecture STORAGE_CHANNEL_ID).
 DOUBT_STORAGE_CHANNEL_ID=
+# Dedicated 32+ char secret for AES-256-GCM group chat encryption, opaque user handles, and media signing.
+# Strongly recommended in production so encryption/handles do not depend on BOT_TOKEN rotation.
+CHAT_ENC_KEY=
+# Optional static secret for bot-to-server internal loopback API calls (auto-generated random hex if unset).
+INTERNAL_API_TOKEN=
 
 # ── Force-join gate (optional) ───────────────────────────────────────────────
 # Comma-separated channel IDs users must join before using the bot. Leave blank to disable.
@@ -84,6 +89,8 @@ CONTACT_LINK=
 # Monetag ad zone ID. The frontend loads the Monetag SDK with this zone via
 # /api/config instead of it being hardcoded in index.html, so it can be
 # changed here without touching frontend code.
+# Temporary moderation pause, default true in server.js unless explicitly set to "false".
+ADS_PAUSED=true
 # Active ad provider: adsgram (default), monetag, or none.
 # Switch to monetag later to enable the existing Monetag ads again.
 AD_PROVIDER=adsgram
@@ -92,14 +99,13 @@ ADSGRAM_BLOCK_ID=57682
 # Retained for switching back to Monetag when needed.
 MONETAG_ZONE_ID=11502469
 
-# ── Storage backend (optional — auto-detected sensible defaults) ────────────
-# SQLite is used as the primary store (fast local reads; MongoDB stays in sync
-# as a backup) UNLESS running on Render (auto-detected via RENDER_SERVICE_ID/
-# RENDER, since Render's disk is ephemeral) or USE_SQLITE is explicitly "false"
-# — in either case only MongoDB is used. You normally don't need to set
-# anything here on a regular VPS/EC2 box; only touch these if you want to
-# override the auto-detected path or force MongoDB-only mode.
-# USE_SQLITE=false
+# ── Storage backend & Proxy ─────────────────────────────────────────────────
+# Number of trusted reverse-proxy hops in front of Express (1 for Render/Nginx, 0 if direct).
+TRUST_PROXY=1
+# Local SQLite is always used as the fast operational cache and synced bidirectionally
+# with MongoDB (including security & payment settings/bans/UTRs). On Render (RENDER=true
+# or RENDER_SERVICE_ID set), SQLite defaults to /tmp/bot_cache.db unless SQLITE_PATH
+# points to a persistent mounted disk; startup syncs security/financial state from MongoDB.
 # SQLITE_PATH=./bot_cache.db
 
 # ── Platform (usually set automatically by your host, not by you) ───────────

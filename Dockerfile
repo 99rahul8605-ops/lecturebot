@@ -1,5 +1,7 @@
 FROM node:20-alpine
 
+ENV NODE_ENV=production
+
 WORKDIR /app
 
 RUN addgroup -g 1001 -S nodejs && adduser -S botuser -u 1001

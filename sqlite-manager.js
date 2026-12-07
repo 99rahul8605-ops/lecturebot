@@ -13,9 +13,47 @@ const path = require('path');
 
 // Render pe /tmp use karo (writable), VPS pe home directory
 const IS_RENDER = !!process.env.RENDER_SERVICE_ID || process.env.RENDER === 'true';
-const USE_SQLITE = !IS_RENDER && process.env.USE_SQLITE !== 'false';
 const DB_PATH = process.env.SQLITE_PATH || (IS_RENDER ? '/tmp/bot_cache.db' : path.join(__dirname, 'bot_cache.db'));
 let _db = null;
+let _mongoose = null;
+
+function setMongoose(mongooseInstance) {
+  if (mongooseInstance) _mongoose = mongooseInstance;
+}
+
+// Lazy-register Mongoose backup models for tables that previously lived in
+// SQLite only (banned_users, adblock_exempt_users, bot_settings, spin_adjustments).
+function _getBackupModels(mongooseInstance) {
+  const m = mongooseInstance || _mongoose;
+  if (!m || !m.models) return {};
+  const Schema = m.Schema;
+  const ensure = (name, def, opts) => m.models[name] || m.model(name, new Schema(def, opts || {}));
+  return {
+    BannedUser: ensure('BannedUser', {
+      userId: { type: String, required: true, unique: true },
+      reason: { type: String, default: '' },
+      bannedAt: { type: Date, default: Date.now },
+      bannedBy: { type: String, default: '' },
+    }),
+    AdblockExemptUser: ensure('AdblockExemptUser', {
+      userId: { type: String, required: true, unique: true },
+      note: { type: String, default: '' },
+      addedAt: { type: Date, default: Date.now },
+      addedBy: { type: String, default: '' },
+    }),
+    BotSetting: ensure('BotSetting', {
+      key: { type: String, required: true, unique: true },
+      valueJson: { type: String, required: true },
+      updatedAt: { type: Date, default: Date.now },
+    }),
+    SpinAdjustment: ensure('SpinAdjustment', {
+      userId: { type: String, required: true, index: true },
+      delta: { type: Number, required: true },
+      note: { type: String, default: '' },
+      createdAt: { type: Date, default: Date.now },
+    }),
+  };
+}
 
 function getDb() {
   if (!_db) {
@@ -30,21 +68,42 @@ function getDb() {
 // ── Table Setup ───────────────────────────────────────────────────────────────
 
 function _setupTables(db) {
-  // ── Self-healing schema check (must run BEFORE the CREATE TABLE block below) ──
-  // reward_redemptions / batch_reward_access are brand-new tables for this
-  // feature. If an earlier/partial deploy left either one on disk with an
-  // incompatible schema (missing columns, or — as seen in production — an
-  // unexpected leftover NOT NULL column with no default, e.g. a stray `reward`
-  // column), CREATE TABLE IF NOT EXISTS is a no-op and every insert would keep
-  // failing forever. Since these are pure ledger tables for a new feature (no
-  // legacy data worth preserving), the safest fix is: if the actual columns
-  // don't EXACTLY match what this code expects, drop the table so it gets
-  // recreated fresh, correct, right below.
-  _resetTableIfIncompatible(db, 'reward_redemptions', ['id', 'userId', 'rewardType', 'batchId', 'batchName', 'pointsCost', 'redeemedAt', 'expiresAt']);
-  _resetTableIfIncompatible(db, 'batch_reward_access', ['userId', 'batchId', 'batchName', 'expiresAt', 'grantedAt']);
-  _resetTableIfIncompatible(db, 'spin_tokens', ['id', 'userId', 'token', 'issuedAt', 'expiresAt']);
-  _resetTableIfIncompatible(db, 'spin_history', ['id', 'userId', 'pointsWon', 'spunAt']);
-  _resetTableIfIncompatible(db, 'watched_lectures', ['userId', 'lectureId', 'watchedAt']);
+  // Non-destructive additive column migrations so legacy schemas never get wiped.
+  _ensureTableColumns(db, 'reward_redemptions', [
+    { name: 'id', def: 'TEXT' },
+    { name: 'userId', def: "TEXT DEFAULT ''" },
+    { name: 'rewardType', def: "TEXT DEFAULT ''" },
+    { name: 'batchId', def: 'TEXT' },
+    { name: 'batchName', def: "TEXT DEFAULT ''" },
+    { name: 'pointsCost', def: 'INTEGER DEFAULT 0' },
+    { name: 'redeemedAt', def: 'INTEGER DEFAULT 0' },
+    { name: 'expiresAt', def: 'INTEGER DEFAULT 0' },
+  ]);
+  _ensureTableColumns(db, 'batch_reward_access', [
+    { name: 'userId', def: "TEXT DEFAULT ''" },
+    { name: 'batchId', def: "TEXT DEFAULT ''" },
+    { name: 'batchName', def: "TEXT DEFAULT ''" },
+    { name: 'expiresAt', def: 'INTEGER DEFAULT 0' },
+    { name: 'grantedAt', def: 'INTEGER DEFAULT 0' },
+  ]);
+  _ensureTableColumns(db, 'spin_tokens', [
+    { name: 'id', def: 'TEXT' },
+    { name: 'userId', def: "TEXT DEFAULT ''" },
+    { name: 'token', def: "TEXT DEFAULT ''" },
+    { name: 'issuedAt', def: 'INTEGER DEFAULT 0' },
+    { name: 'expiresAt', def: 'INTEGER DEFAULT 0' },
+  ]);
+  _ensureTableColumns(db, 'spin_history', [
+    { name: 'id', def: 'TEXT' },
+    { name: 'userId', def: "TEXT DEFAULT ''" },
+    { name: 'pointsWon', def: 'INTEGER DEFAULT 0' },
+    { name: 'spunAt', def: 'INTEGER DEFAULT 0' },
+  ]);
+  _ensureTableColumns(db, 'watched_lectures', [
+    { name: 'userId', def: "TEXT DEFAULT ''" },
+    { name: 'lectureId', def: "TEXT DEFAULT ''" },
+    { name: 'watchedAt', def: 'INTEGER DEFAULT 0' },
+  ]);
 
   // file_records holds real user data (unlike the ledger tables above), so we
   // never drop it on schema mismatch — just add the new column if it's
@@ -379,22 +438,23 @@ function _setupTables(db) {
   `);
 }
 
-function _resetTableIfIncompatible(db, table, expectedColumns) {
+function _ensureTableColumns(db, table, columns) {
   let existingCols;
   try {
     existingCols = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
   } catch (e) {
-    return; // couldn't inspect it — leave it for CREATE TABLE IF NOT EXISTS to handle
+    return;
   }
-  if (existingCols.length === 0) return; // table doesn't exist yet — nothing to reset
+  if (existingCols.length === 0) return; // table doesn't exist yet
   const existingSet = new Set(existingCols);
-  const matches = existingCols.length === expectedColumns.length && expectedColumns.every(c => existingSet.has(c));
-  if (!matches) {
-    console.log(`  🔧 ${table} schema mismatch (has: [${existingCols.join(',')}], expected: [${expectedColumns.join(',')}]) — resetting table`);
-    try {
-      db.exec(`DROP TABLE IF EXISTS ${table}`);
-    } catch (e) {
-      console.error(`  ❌ Failed to reset ${table}:`, e.message);
+  for (const col of columns) {
+    if (!existingSet.has(col.name)) {
+      try {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.def}`);
+        console.log(`  🔧 Added missing column ${table}.${col.name}`);
+      } catch (e) {
+        console.error(`  ❌ Failed adding column ${table}.${col.name}:`, e.message);
+      }
     }
   }
 }
@@ -402,7 +462,9 @@ function _resetTableIfIncompatible(db, table, expectedColumns) {
 // ── Startup Sync from MongoDB ─────────────────────────────────────────────────
 
 async function syncFromMongo(mongoose) {
+  setMongoose(mongoose);
   const db = getDb();
+  const extraModels = _getBackupModels(mongoose);
   console.log('🔄 Syncing from MongoDB to SQLite...');
 
   try {
@@ -683,17 +745,22 @@ async function syncFromMongo(mongoose) {
   } catch (e) { console.error('  ❌ AdsFreeSubscriptions sync error:', e.message); }
 
   try {
-    // 12. Reward Redemptions
+    // 12. Reward Redemptions (deduplicated against both _id and natural timestamp tuple)
     const RewardRedemption = mongoose.models.RewardRedemption;
     if (RewardRedemption) {
       const rows = await RewardRedemption.find({}).lean();
+      const hasTuple = db.prepare(`SELECT 1 FROM reward_redemptions WHERE id=? OR (userId=? AND pointsCost=? AND redeemedAt=?) LIMIT 1`);
       const upsertRR = db.prepare(`INSERT INTO reward_redemptions(id,userId,rewardType,batchId,batchName,pointsCost,redeemedAt,expiresAt)
         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`);
       const rrTx = db.transaction(() => {
-        for (const r of rows) upsertRR.run(
-          String(r._id), r.userId, r.rewardType, r.batchId || null, r.batchName || '',
-          r.pointsCost, new Date(r.redeemedAt || 0).getTime(), new Date(r.expiresAt || 0).getTime()
-        );
+        for (const r of rows) {
+          const ts = new Date(r.redeemedAt || 0).getTime();
+          if (hasTuple.get(String(r._id), r.userId, r.pointsCost, ts)) continue;
+          upsertRR.run(
+            String(r._id), r.userId, r.rewardType, r.batchId || null, r.batchName || '',
+            r.pointsCost, ts, new Date(r.expiresAt || 0).getTime()
+          );
+        }
       });
       rrTx();
       console.log(`  ✅ Reward Redemptions: ${rows.length}`);
@@ -720,14 +787,19 @@ async function syncFromMongo(mongoose) {
   } catch (e) { console.error('  ❌ Batch Reward Access sync error:', e.message); }
 
   try {
-    // 14. Spin History (spin_tokens are short-lived ad-watch proofs — not worth syncing, same as ad_tokens)
+    // 14. Spin History (deduplicated against both _id and natural timestamp tuple)
     const SpinHistory = mongoose.models.SpinHistory;
     if (SpinHistory) {
       const rows = await SpinHistory.find({}).lean();
+      const hasTuple = db.prepare(`SELECT 1 FROM spin_history WHERE id=? OR (userId=? AND pointsWon=? AND spunAt=?) LIMIT 1`);
       const upsertSH = db.prepare(`INSERT INTO spin_history(id,userId,pointsWon,spunAt)
         VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING`);
       const shTx = db.transaction(() => {
-        for (const r of rows) upsertSH.run(String(r._id), r.userId, r.pointsWon, new Date(r.spunAt || 0).getTime());
+        for (const r of rows) {
+          const ts = new Date(r.spunAt || 0).getTime();
+          if (hasTuple.get(String(r._id), r.userId, r.pointsWon, ts)) continue;
+          upsertSH.run(String(r._id), r.userId, r.pointsWon, ts);
+        }
       });
       shTx();
       console.log(`  ✅ Spin History: ${rows.length}`);
@@ -754,15 +826,86 @@ async function syncFromMongo(mongoose) {
     const PointAdjustment = mongoose.models.PointAdjustment;
     if (PointAdjustment) {
       const rows = await PointAdjustment.find({}).lean();
+      const hasTuple = db.prepare(`SELECT 1 FROM point_adjustments WHERE id=? OR (userId=? AND points=? AND createdAt=?) LIMIT 1`);
       const upsertPA = db.prepare(`INSERT INTO point_adjustments(id,userId,points,note,createdAt)
         VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`);
       const paTx = db.transaction(() => {
-        for (const r of rows) upsertPA.run(String(r._id), r.userId, r.points, r.note||'', new Date(r.createdAt||0).getTime());
+        for (const r of rows) {
+          const ts = new Date(r.createdAt || 0).getTime();
+          if (hasTuple.get(String(r._id), r.userId, r.points, ts)) continue;
+          upsertPA.run(String(r._id), r.userId, r.points, r.note||'', ts);
+        }
       });
       paTx();
       console.log(`  ✅ Point Adjustments: ${rows.length}`);
     }
   } catch (e) { console.error('  ❌ Point Adjustments sync error:', e.message); }
+
+  try {
+    // 17. Spin Adjustments
+    const SpinAdjustment = mongoose.models.SpinAdjustment || extraModels.SpinAdjustment;
+    if (SpinAdjustment) {
+      const rows = await SpinAdjustment.find({}).lean();
+      const hasTuple = db.prepare(`SELECT 1 FROM spin_adjustments WHERE id=? OR (userId=? AND delta=? AND createdAt=?) LIMIT 1`);
+      const upsertSA = db.prepare(`INSERT INTO spin_adjustments(id,userId,delta,note,createdAt)
+        VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`);
+      const saTx = db.transaction(() => {
+        for (const r of rows) {
+          const ts = new Date(r.createdAt || 0).getTime();
+          if (hasTuple.get(String(r._id), String(r.userId), r.delta, ts)) continue;
+          upsertSA.run(String(r._id), String(r.userId), r.delta, r.note||'', ts);
+        }
+      });
+      saTx();
+      console.log(`  ✅ Spin Adjustments: ${rows.length}`);
+    }
+  } catch (e) { console.error('  ❌ Spin Adjustments sync error:', e.message); }
+
+  try {
+    // 18. Banned Users (security-critical across container restarts)
+    const BannedUser = extraModels.BannedUser;
+    if (BannedUser) {
+      const rows = await BannedUser.find({}).lean();
+      const upsertBU = db.prepare(`INSERT INTO banned_users(userId,reason,bannedAt,bannedBy)
+        VALUES(?,?,?,?) ON CONFLICT(userId) DO UPDATE SET reason=excluded.reason, bannedAt=excluded.bannedAt, bannedBy=excluded.bannedBy`);
+      const buTx = db.transaction(() => {
+        for (const r of rows) upsertBU.run(String(r.userId), r.reason||'', new Date(r.bannedAt||0).getTime(), String(r.bannedBy||''));
+      });
+      buTx();
+      console.log(`  ✅ Banned Users: ${rows.length}`);
+    }
+  } catch (e) { console.error('  ❌ Banned Users sync error:', e.message); }
+
+  try {
+    // 19. Adblock Exempt Users
+    const AdblockExemptUser = extraModels.AdblockExemptUser;
+    if (AdblockExemptUser) {
+      const rows = await AdblockExemptUser.find({}).lean();
+      const upsertAE = db.prepare(`INSERT INTO adblock_exempt_users(userId,note,addedAt,addedBy)
+        VALUES(?,?,?,?) ON CONFLICT(userId) DO UPDATE SET note=excluded.note, addedAt=excluded.addedAt, addedBy=excluded.addedBy`);
+      const aeTx = db.transaction(() => {
+        for (const r of rows) upsertAE.run(String(r.userId), r.note||'', new Date(r.addedAt||0).getTime(), String(r.addedBy||''));
+      });
+      aeTx();
+      console.log(`  ✅ Adblock Exempt Users: ${rows.length}`);
+    }
+  } catch (e) { console.error('  ❌ Adblock Exempt sync error:', e.message); }
+
+  try {
+    // 20. Bot Settings (web_admins, used_utrs, maintenance_*, adsFreePrice_*, spin_daily_limit, suspicious_rules)
+    const BotSetting = extraModels.BotSetting;
+    if (BotSetting) {
+      const rows = await BotSetting.find({}).lean();
+      const upsertBS = db.prepare(`INSERT INTO bot_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`);
+      const bsTx = db.transaction(() => {
+        for (const r of rows) {
+          if (r.key && typeof r.valueJson === 'string') upsertBS.run(r.key, r.valueJson);
+        }
+      });
+      bsTx();
+      console.log(`  ✅ Bot Settings: ${rows.length}`);
+    }
+  } catch (e) { console.error('  ❌ Bot Settings sync error:', e.message); }
 
   console.log('✅ SQLite sync complete');
 }
@@ -795,7 +938,9 @@ async function syncFromMongo(mongoose) {
 // recomputes live from SQLite, so this snapshot can never cause a points mismatch
 // in the product itself, only go stale in the Mongo copy until the next /sync.
 async function syncToMongo(mongoose, getPointsBreakdown) {
+  setMongoose(mongoose);
   const db = getDb();
+  const extraModels = _getBackupModels(mongoose);
   const summary = {};
   console.log('🔄 Syncing from SQLite to MongoDB...');
 
@@ -1010,24 +1155,25 @@ async function syncToMongo(mongoose, getPointsBreakdown) {
   } catch (e) { console.error('  ❌ AdsFreeSubscriptions sync error:', e.message); summary.adsFreeSubscriptions = 'error'; }
 
   try {
-    // 11. Reward Redemptions (ledger — best-effort match on userId+pointsCost+redeemedAt,
-    // same shared Date instance used on both writes at insert time, see course.js redeem route)
+    // 11. Reward Redemptions (SQLite id === Mongo _id when hex24; tuple fallback for legacy rows)
     const RewardRedemption = mongoose.models.RewardRedemption;
     if (RewardRedemption) {
       const rows = db.prepare(`SELECT * FROM reward_redemptions`).all();
-      const ops = rows.map(r => ({
-        updateOne: {
-          filter: { userId: r.userId, pointsCost: r.pointsCost, redeemedAt: new Date(r.redeemedAt||0) },
-          update: { $setOnInsert: {
+      let ok = 0;
+      for (const r of rows) {
+        try {
+          const isHex24 = /^[a-f0-9]{24}$/i.test(String(r.id || ''));
+          const filter = isHex24 ? { _id: r.id } : { userId: r.userId, pointsCost: r.pointsCost, redeemedAt: new Date(r.redeemedAt||0) };
+          await RewardRedemption.updateOne(filter, { $setOnInsert: {
+            ...(isHex24 ? { _id: r.id } : {}),
             userId: r.userId, rewardType: r.rewardType, batchId: r.batchId||null, batchName: r.batchName||'',
             pointsCost: r.pointsCost, redeemedAt: new Date(r.redeemedAt||0), expiresAt: new Date(r.expiresAt||0),
-          } },
-          upsert: true,
-        },
-      }));
-      if (ops.length) await RewardRedemption.bulkWrite(ops, { ordered: false });
-      summary.rewardRedemptions = rows.length;
-      console.log(`  ✅ Reward Redemptions: ${rows.length}`);
+          } }, { upsert: true });
+          ok++;
+        } catch (e) {}
+      }
+      summary.rewardRedemptions = ok;
+      console.log(`  ✅ Reward Redemptions: ${ok}/${rows.length}`);
     }
   } catch (e) { console.error('  ❌ Reward Redemptions sync error:', e.message); summary.rewardRedemptions = 'error'; }
 
@@ -1050,21 +1196,24 @@ async function syncToMongo(mongoose, getPointsBreakdown) {
   } catch (e) { console.error('  ❌ Batch Reward Access sync error:', e.message); summary.batchRewardAccess = 'error'; }
 
   try {
-    // 13. Spin History (ledger — best-effort match on userId+pointsWon+spunAt, same
-    // shared Date instance used on both writes at insert time)
+    // 13. Spin History (SQLite id === Mongo _id when hex24; tuple fallback for legacy rows)
     const SpinHistory = mongoose.models.SpinHistory;
     if (SpinHistory) {
       const rows = db.prepare(`SELECT * FROM spin_history`).all();
-      const ops = rows.map(r => ({
-        updateOne: {
-          filter: { userId: r.userId, pointsWon: r.pointsWon, spunAt: new Date(r.spunAt||0) },
-          update: { $setOnInsert: { userId: r.userId, pointsWon: r.pointsWon, spunAt: new Date(r.spunAt||0) } },
-          upsert: true,
-        },
-      }));
-      if (ops.length) await SpinHistory.bulkWrite(ops, { ordered: false });
-      summary.spinHistory = rows.length;
-      console.log(`  ✅ Spin History: ${rows.length}`);
+      let ok = 0;
+      for (const r of rows) {
+        try {
+          const isHex24 = /^[a-f0-9]{24}$/i.test(String(r.id || ''));
+          const filter = isHex24 ? { _id: r.id } : { userId: r.userId, pointsWon: r.pointsWon, spunAt: new Date(r.spunAt||0) };
+          await SpinHistory.updateOne(filter, { $setOnInsert: {
+            ...(isHex24 ? { _id: r.id } : {}),
+            userId: r.userId, pointsWon: r.pointsWon, spunAt: new Date(r.spunAt||0),
+          } }, { upsert: true });
+          ok++;
+        } catch (e) {}
+      }
+      summary.spinHistory = ok;
+      console.log(`  ✅ Spin History: ${ok}/${rows.length}`);
     }
   } catch (e) { console.error('  ❌ Spin History sync error:', e.message); summary.spinHistory = 'error'; }
 
@@ -1102,6 +1251,84 @@ async function syncToMongo(mongoose, getPointsBreakdown) {
       console.log(`  ✅ Point Adjustments: ${ok}/${rows.length}`);
     }
   } catch (e) { console.error('  ❌ Point Adjustments sync error:', e.message); summary.pointAdjustments = 'error'; }
+
+  try {
+    // 16. Spin Adjustments
+    const SpinAdjustment = mongoose.models.SpinAdjustment || extraModels.SpinAdjustment;
+    if (SpinAdjustment) {
+      const rows = db.prepare(`SELECT * FROM spin_adjustments`).all();
+      let ok = 0;
+      for (const r of rows) {
+        try {
+          await SpinAdjustment.findByIdAndUpdate(r.id, { userId: String(r.userId), delta: r.delta, note: r.note||'', createdAt: new Date(r.createdAt||0) }, { upsert: true });
+          ok++;
+        } catch (e) {}
+      }
+      summary.spinAdjustments = ok;
+      console.log(`  ✅ Spin Adjustments: ${ok}/${rows.length}`);
+    }
+  } catch (e) { console.error('  ❌ Spin Adjustments sync error:', e.message); summary.spinAdjustments = 'error'; }
+
+  try {
+    // 17. Banned Users (remove stale Mongo rows if unbanned locally too)
+    const BannedUser = extraModels.BannedUser;
+    if (BannedUser) {
+      const rows = db.prepare(`SELECT * FROM banned_users`).all();
+      const activeIds = rows.map(r => String(r.userId));
+      await BannedUser.deleteMany(activeIds.length ? { userId: { $nin: activeIds } } : {});
+      if (rows.length) {
+        await BannedUser.bulkWrite(rows.map(r => ({
+          updateOne: {
+            filter: { userId: String(r.userId) },
+            update: { $set: { userId: String(r.userId), reason: r.reason||'', bannedAt: new Date(r.bannedAt||0), bannedBy: String(r.bannedBy||'') } },
+            upsert: true,
+          },
+        })), { ordered: false });
+      }
+      summary.bannedUsers = rows.length;
+      console.log(`  ✅ Banned Users: ${rows.length}`);
+    }
+  } catch (e) { console.error('  ❌ Banned Users sync error:', e.message); summary.bannedUsers = 'error'; }
+
+  try {
+    // 18. Adblock Exempt Users
+    const AdblockExemptUser = extraModels.AdblockExemptUser;
+    if (AdblockExemptUser) {
+      const rows = db.prepare(`SELECT * FROM adblock_exempt_users`).all();
+      const activeIds = rows.map(r => String(r.userId));
+      await AdblockExemptUser.deleteMany(activeIds.length ? { userId: { $nin: activeIds } } : {});
+      if (rows.length) {
+        await AdblockExemptUser.bulkWrite(rows.map(r => ({
+          updateOne: {
+            filter: { userId: String(r.userId) },
+            update: { $set: { userId: String(r.userId), note: r.note||'', addedAt: new Date(r.addedAt||0), addedBy: String(r.addedBy||'') } },
+            upsert: true,
+          },
+        })), { ordered: false });
+      }
+      summary.adblockExemptUsers = rows.length;
+      console.log(`  ✅ Adblock Exempt Users: ${rows.length}`);
+    }
+  } catch (e) { console.error('  ❌ Adblock Exempt sync error:', e.message); summary.adblockExemptUsers = 'error'; }
+
+  try {
+    // 19. Bot Settings
+    const BotSetting = extraModels.BotSetting;
+    if (BotSetting) {
+      const rows = db.prepare(`SELECT * FROM bot_settings`).all();
+      if (rows.length) {
+        await BotSetting.bulkWrite(rows.map(r => ({
+          updateOne: {
+            filter: { key: r.key },
+            update: { $set: { key: r.key, valueJson: r.value, updatedAt: new Date() } },
+            upsert: true,
+          },
+        })), { ordered: false });
+      }
+      summary.botSettings = rows.length;
+      console.log(`  ✅ Bot Settings: ${rows.length}`);
+    }
+  } catch (e) { console.error('  ❌ Bot Settings sync error:', e.message); summary.botSettings = 'error'; }
 
   console.log('✅ SQLite → MongoDB sync complete');
   return summary;
@@ -1367,7 +1594,7 @@ const fileRecord = {
       .run(id, code, file_id, file_unique_id||'', file_type, file_name||'file', uploaded_by||null, Date.now(), channel_msg_id||null);
   },
   findByCode(code) {
-    const r = getDb().prepare(`SELECT * FROM file_records WHERE code=? COLLATE NOCASE`).get(code);
+    const r = getDb().prepare(`SELECT * FROM file_records WHERE code=?`).get(code);
     return r ? _fileRow(r) : null;
   },
   findById(id) {
@@ -1423,7 +1650,7 @@ const fileRecord = {
     return true;
   },
   deleteByCode(code, uploadedBy) {
-    return getDb().prepare(`DELETE FROM file_records WHERE code=? COLLATE NOCASE AND uploaded_by=?`).run(code, uploadedBy).changes > 0;
+    return getDb().prepare(`DELETE FROM file_records WHERE code=? AND uploaded_by=?`).run(code, uploadedBy).changes > 0;
   },
   // All records — /migrate needs both healthy rows and legacy rows that lost
   // channel_msg_id so it can attempt a safe storage-channel recovery.
@@ -1471,7 +1698,7 @@ const bulkBatch = {
       .run(id, batch_code, user_id, JSON.stringify(files||[]), Date.now());
   },
   findByCode(code) {
-    const r = getDb().prepare(`SELECT * FROM bulk_batches WHERE batch_code=? COLLATE NOCASE`).get(code);
+    const r = getDb().prepare(`SELECT * FROM bulk_batches WHERE batch_code=?`).get(code);
     return r ? _bulkRow(r) : null;
   },
   findByUser(userId) {
@@ -1484,7 +1711,7 @@ const bulkBatch = {
     return getDb().prepare(`SELECT COUNT(*) as c FROM bulk_batches`).get().c;
   },
   deleteByCode(code, userId) {
-    return getDb().prepare(`DELETE FROM bulk_batches WHERE batch_code=? COLLATE NOCASE AND user_id=?`).run(code, userId).changes > 0;
+    return getDb().prepare(`DELETE FROM bulk_batches WHERE batch_code=? AND user_id=?`).run(code, userId).changes > 0;
   },
   // All bulk batches — used by /migrate to walk every file inside every batch.
   findAll() {
@@ -1724,18 +1951,31 @@ const watchedLecture = {
 
 const bannedUser = {
   isBanned(userId) {
-    return !!getDb().prepare(`SELECT 1 FROM banned_users WHERE userId=?`).get(userId);
+    if (!userId && userId !== 0) return false;
+    return !!getDb().prepare(`SELECT 1 FROM banned_users WHERE userId=?`).get(String(userId));
   },
   ban({ userId, reason, bannedBy }) {
+    const uid = String(userId);
+    const now = Date.now();
+    const by = String(bannedBy || '');
     getDb().prepare(`INSERT INTO banned_users(userId,reason,bannedAt,bannedBy) VALUES(?,?,?,?)
       ON CONFLICT(userId) DO UPDATE SET reason=excluded.reason, bannedAt=excluded.bannedAt, bannedBy=excluded.bannedBy`)
-      .run(String(userId), reason || '', Date.now(), String(bannedBy || ''));
+      .run(uid, reason || '', now, by);
+    const { BannedUser } = _getBackupModels();
+    if (BannedUser) {
+      BannedUser.updateOne({ userId: uid }, { $set: { userId: uid, reason: reason || '', bannedAt: new Date(now), bannedBy: by } }, { upsert: true }).catch(() => {});
+    }
   },
   // Returns true if the user was actually banned before (so callers can tell
   // "removed" apart from "wasn't banned in the first place").
   unban(userId) {
-    const existed = !!getDb().prepare(`SELECT 1 FROM banned_users WHERE userId=?`).get(String(userId));
-    getDb().prepare(`DELETE FROM banned_users WHERE userId=?`).run(String(userId));
+    const uid = String(userId);
+    const existed = !!getDb().prepare(`SELECT 1 FROM banned_users WHERE userId=?`).get(uid);
+    getDb().prepare(`DELETE FROM banned_users WHERE userId=?`).run(uid);
+    const { BannedUser } = _getBackupModels();
+    if (BannedUser) {
+      BannedUser.deleteOne({ userId: uid }).catch(() => {});
+    }
     return existed;
   },
   findOne(userId) {
@@ -1757,15 +1997,27 @@ const adblockExempt = {
     return !!getDb().prepare(`SELECT 1 FROM adblock_exempt_users WHERE userId=?`).get(String(userId));
   },
   add({ userId, note, addedBy }) {
+    const uid = String(userId);
+    const now = Date.now();
+    const by = String(addedBy || '');
     getDb().prepare(`INSERT INTO adblock_exempt_users(userId,note,addedAt,addedBy) VALUES(?,?,?,?)
       ON CONFLICT(userId) DO UPDATE SET note=excluded.note, addedAt=excluded.addedAt, addedBy=excluded.addedBy`)
-      .run(String(userId), note || '', Date.now(), String(addedBy || ''));
+      .run(uid, note || '', now, by);
+    const { AdblockExemptUser } = _getBackupModels();
+    if (AdblockExemptUser) {
+      AdblockExemptUser.updateOne({ userId: uid }, { $set: { userId: uid, note: note || '', addedAt: new Date(now), addedBy: by } }, { upsert: true }).catch(() => {});
+    }
   },
   // Returns true if the user was actually exempt before (so callers can tell
   // "removed" apart from "wasn't exempt in the first place").
   remove(userId) {
-    const existed = !!getDb().prepare(`SELECT 1 FROM adblock_exempt_users WHERE userId=?`).get(String(userId));
-    getDb().prepare(`DELETE FROM adblock_exempt_users WHERE userId=?`).run(String(userId));
+    const uid = String(userId);
+    const existed = !!getDb().prepare(`SELECT 1 FROM adblock_exempt_users WHERE userId=?`).get(uid);
+    getDb().prepare(`DELETE FROM adblock_exempt_users WHERE userId=?`).run(uid);
+    const { AdblockExemptUser } = _getBackupModels();
+    if (AdblockExemptUser) {
+      AdblockExemptUser.deleteOne({ userId: uid }).catch(() => {});
+    }
     return existed;
   },
   listAll() {
@@ -1804,9 +2056,14 @@ const settings = {
     try { return JSON.parse(r.value); } catch (e) { return fallback; }
   },
   set(key, value) {
+    const serialized = JSON.stringify(value);
     getDb().prepare(`INSERT INTO bot_settings(key,value) VALUES(?,?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
-      .run(key, JSON.stringify(value));
+      .run(key, serialized);
+    const { BotSetting } = _getBackupModels();
+    if (BotSetting) {
+      BotSetting.updateOne({ key }, { $set: { key, valueJson: serialized, updatedAt: new Date() } }, { upsert: true }).catch(() => {});
+    }
   },
 };
 
@@ -1861,6 +2118,7 @@ function generateId() {
 
 module.exports = {
   getDb,
+  setMongoose,
   syncFromMongo,
   syncToMongo,
   batch,

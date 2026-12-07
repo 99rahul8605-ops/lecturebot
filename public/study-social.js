@@ -88,12 +88,18 @@
       '<div class="st-copybox"><span id="invLink">' + esc(g.inviteLink || g.inviteCode) + '</span><button data-act="copyInvite" data-t="' + esc(g.inviteLink || g.inviteCode) + '">Copy</button></div>' +
       '<div class="st-muted" style="margin:8px 0">Invite code: <b>' + esc(g.inviteCode || '') + '</b></div>' +
       '<button class="st-cta" data-act="shareInvite" data-t="' + esc(g.inviteLink || g.inviteCode) + '" data-n="' + esc(g.name) + '"><i class="ti ti-brand-telegram"></i>Share on Telegram</button>' +
-      (created ? '<button class="st-cta st-ghostbtn" data-act="openGroup" data-id="' + g.id + '">Open group</button>' : ''));
+      (g.role === 'admin' ? '<button class="st-cta st-ghostbtn" data-act="rotateInvite">Reset invite link</button>' : '') +
+      (created ? '<button class="st-cta st-ghostbtn" data-act="openGroup" data-id="' + esc(g.id) + '">Open group</button>' : ''));
+  };
+  ACT.rotateInvite = async function () {
+    if (!G || G.role !== 'admin') return;
+    try { var r = await S.api('/groups/' + G.id + '/rotate-code', 'POST'); G.meta = r.group; SO.inviteSheet(r.group, false); S.say('Invite link reset'); }
+    catch (e) { S.say(S.err(e), 'error'); }
   };
   ACT.copyInvite = function (el) { copy(el.getAttribute('data-t'), 'Invite link copied'); };
   ACT.shareInvite = function (el) {
     var url = 'https://t.me/share/url?url=' + encodeURIComponent(el.getAttribute('data-t')) + '&text=' + encodeURIComponent('Join my study group "' + el.getAttribute('data-n') + '" and study together!');
-    try { Telegram.WebApp.openTelegramLink(url); } catch (_) { window.open(url, '_blank'); }
+    try { Telegram.WebApp.openTelegramLink(url); } catch (_) { window.open(url, '_blank', 'noopener,noreferrer'); }
   };
 
   // ═════════════════════════ GLOBAL ROOM ═════════════════════════
@@ -309,19 +315,20 @@
   ACT.msgMenu = function (el) {
     if (Date.now() - swipedAt < 450) return;               // that was the end of a swipe, not a tap
     var m = msgById(el.getAttribute('data-id')); if (!m) return;
-    var isMod = G.role === 'admin' || G.role === 'coadmin', can = !m.mine && canModerate(m.role) && m.userId !== 'system';
+    var uh = m.senderHandle || '';
+    var isMod = G.role === 'admin' || G.role === 'coadmin', can = !m.mine && canModerate(m.role) && uh && uh !== 'system';
     S.sheet('<div class="st-quote">' + esc(m.text.slice(0, 120)) + '</div><div class="st-list">' +
-      (G.canPost === false ? '' : '<button class="st-opt" data-act="replyMsg" data-id="' + m.id + '"><i class="ti ti-arrow-back-up"></i><span>Reply</span></button>') +
-      (isMod ? '<button class="st-opt" data-act="pinMsg" data-id="' + m.id + '"><i class="ti ti-pin"></i><span>Pin message</span></button>' : '') +
-      (can ? '<button class="st-opt" data-act="muteUser" data-u="' + m.userId + '" data-min="60"><i class="ti ti-volume-off"></i><span>Mute ' + esc(m.name) + ' for 1 hour</span></button>' : '') +
-      (m.mine || isMod ? '<button class="st-opt st-bad" data-act="delMsg" data-id="' + m.id + '"><i class="ti ti-trash"></i><span>Delete message</span></button>' : '') + '</div>');
+      (G.canPost === false ? '' : '<button class="st-opt" data-act="replyMsg" data-id="' + esc(m.id) + '"><i class="ti ti-arrow-back-up"></i><span>Reply</span></button>') +
+      (isMod ? '<button class="st-opt" data-act="pinMsg" data-id="' + esc(m.id) + '"><i class="ti ti-pin"></i><span>Pin message</span></button>' : '') +
+      (can ? '<button class="st-opt" data-act="muteUser" data-u="' + esc(uh) + '" data-min="60"><i class="ti ti-volume-off"></i><span>Mute ' + esc(m.name) + ' for 1 hour</span></button>' : '') +
+      (m.mine || isMod ? '<button class="st-opt st-bad" data-act="delMsg" data-id="' + esc(m.id) + '"><i class="ti ti-trash"></i><span>Delete message</span></button>' : '') + '</div>');
   };
   ACT.pinMsg = async function (el) { try { await S.api('/groups/' + G.id + '/pin', 'POST', { messageId: el.getAttribute('data-id') }); S.closeSheet(); loadMsgs(); S.say('Pinned'); } catch (e) { S.say(S.err(e), 'error'); } };
   ACT.delMsg = async function (el) {
     try { await S.api('/groups/' + G.id + '/messages/' + el.getAttribute('data-id'), 'DELETE'); S.closeSheet(); G.cursor = null; busy = false; loadMsgs(); } catch (e) { S.say(S.err(e), 'error'); }
   };
   ACT.muteUser = async function (el) {
-    try { await S.api('/groups/' + G.id + '/members/' + el.getAttribute('data-u') + '/mute', 'POST', { minutes: +el.getAttribute('data-min') }); S.closeSheet(); S.say(+el.getAttribute('data-min') ? 'Member muted' : 'Member unmuted'); } catch (e) { S.say(S.err(e), 'error'); }
+    try { await S.api('/groups/' + G.id + '/members/' + encodeURIComponent(el.getAttribute('data-u')) + '/mute', 'POST', { minutes: +el.getAttribute('data-min') }); S.closeSheet(); S.say(+el.getAttribute('data-min') ? 'Member muted' : 'Member unmuted'); } catch (e) { S.say(S.err(e), 'error'); }
   };
 
   // ═════════════════════════ MANAGE (roles + settings) ═════════════════════════
@@ -337,11 +344,11 @@
       var h = '<div class="st-row">' + back('backGroup') + '<div class="st-grow"><div class="st-muted">' + esc(g.name) + '</div><h2 class="st-h2" style="margin:0">Manage group</h2></div></div>' +
         '<div class="st-note"><b>Co-admin</b> can moderate chat and mute or remove members. Only the <b>Admin</b> can appoint co-admins.</div>' +
         '<div class="st-lbl">Co-admins \u00b7 ' + co.length + ' of ' + g.maxCoAdmins + '</div><div class="st-list">' +
-        (co.length ? co.map(function (m) { return '<div class="st-mem">' + av(m.name) + '<div class="st-grow"><b>' + esc(m.name) + '</b></div>' + (isAdmin ? '<button class="st-btn-out" data-act="rmCo" data-u="' + m.userId + '">Remove role</button>' : '') + '</div>'; }).join('') : '<div class="st-empty">No co-admins yet</div>') + '</div>' +
+        (co.length ? co.map(function (m) { return '<div class="st-mem">' + av(m.name) + '<div class="st-grow"><b>' + esc(m.name) + '</b></div>' + (isAdmin ? '<button class="st-btn-out" data-act="rmCo" data-u="' + esc(m.handle) + '">Remove role</button>' : '') + '</div>'; }).join('') : '<div class="st-empty">No co-admins yet</div>') + '</div>' +
         '<div class="st-lbl">Members</div><div class="st-list">' + mem.map(function (m) {
           return '<div class="st-mem">' + av(m.name) + '<div class="st-grow"><b>' + esc(m.name) + '</b>' + (m.muted ? '<span class="st-role">MUTED</span>' : '') + '</div>' +
-            (isAdmin && co.length < g.maxCoAdmins ? '<button class="st-btn-out st-fill" data-act="mkCo" data-u="' + m.userId + '">Make co-admin</button>' : '') +
-            '<button class="st-back st-sm" data-act="memMenu" data-u="' + m.userId + '" aria-label="More actions"><i class="ti ti-dots"></i></button></div>';
+            (isAdmin && co.length < g.maxCoAdmins ? '<button class="st-btn-out st-fill" data-act="mkCo" data-u="' + esc(m.handle) + '">Make co-admin</button>' : '') +
+            '<button class="st-back st-sm" data-act="memMenu" data-u="' + esc(m.handle) + '" aria-label="More actions"><i class="ti ti-dots"></i></button></div>';
         }).join('') + (mem.length ? '' : '<div class="st-empty">Invite friends to see them here</div>') + '</div>' +
         '<div class="st-lbl">Chat settings</div><div class="st-card"><div class="st-seg st-seg-sm"><button data-act="chatMode" data-v="everyone" class="' + (g.chatMode === 'everyone' ? 'on' : '') + '">Everyone</button><button data-act="chatMode" data-v="admins" class="' + (g.chatMode === 'admins' ? 'on' : '') + '">Admins only</button></div>' +
         '<label class="st-toggle"><span><b>Slow mode</b><small>Each member can send one message every 30 seconds</small></span><input id="slowMode" type="checkbox" ' + (g.slowSec ? 'checked' : '') + ' data-act="slowMode"></label></div>' +
@@ -354,21 +361,21 @@
   };
   ACT.backGroup = function () { S.go('group', { id: G.id, view: 'timers' }); };
   function act(fn) { return async function (el) { try { await fn(el); } catch (e) { S.say(S.err(e), 'error'); } }; }
-  ACT.mkCo = act(async function (el) { await S.api('/groups/' + G.id + '/coadmins', 'POST', { userId: el.getAttribute('data-u') }); S.say('Co-admin appointed'); SO.manage({ id: G.id }); });
-  ACT.rmCo = act(async function (el) { await S.api('/groups/' + G.id + '/coadmins/' + el.getAttribute('data-u'), 'DELETE'); SO.manage({ id: G.id }); });
+  ACT.mkCo = act(async function (el) { await S.api('/groups/' + G.id + '/coadmins', 'POST', { memberHandle: el.getAttribute('data-u') }); S.say('Co-admin appointed'); SO.manage({ id: G.id }); });
+  ACT.rmCo = act(async function (el) { await S.api('/groups/' + G.id + '/coadmins/' + encodeURIComponent(el.getAttribute('data-u')), 'DELETE'); SO.manage({ id: G.id }); });
   ACT.chatMode = act(async function (el) { await S.api('/groups/' + G.id, 'PUT', { chatMode: el.getAttribute('data-v') }); SO.manage({ id: G.id }); });
   ACT.slowMode = act(async function (el) { await S.api('/groups/' + G.id, 'PUT', { slowSec: el.checked ? 30 : 0 }); });
   ACT.saveGroup = act(async function () { await S.api('/groups/' + G.id, 'PUT', { dailyGoalMin: Math.round((+$('goalH').value || 0) * 60), showTimers: $('showT').checked }); S.say('Saved'); });
   ACT.memMenu = function (el) {
-    var u = el.getAttribute('data-u'), m = G.members.filter(function (x) { return x.userId === u; })[0]; if (!m) return;
+    var u = el.getAttribute('data-u'), m = G.members.filter(function (x) { return x.handle === u; })[0]; if (!m) return;
     S.sheet('<h2 class="st-h2">' + esc(m.name) + '</h2><div class="st-list">' +
-      (m.muted ? '<button class="st-opt" data-act="muteUser" data-u="' + u + '" data-min="0"><i class="ti ti-volume"></i><span>Unmute</span></button>'
-        : '<button class="st-opt" data-act="muteUser" data-u="' + u + '" data-min="60"><i class="ti ti-volume-off"></i><span>Mute for 1 hour</span></button><button class="st-opt" data-act="muteUser" data-u="' + u + '" data-min="1440"><i class="ti ti-volume-off"></i><span>Mute for 24 hours</span></button>') +
-      '<button class="st-opt st-bad" data-act="kick" data-u="' + u + '"><i class="ti ti-user-x"></i><span>Remove from group</span></button></div>');
+      (m.muted ? '<button class="st-opt" data-act="muteUser" data-u="' + esc(u) + '" data-min="0"><i class="ti ti-volume"></i><span>Unmute</span></button>'
+        : '<button class="st-opt" data-act="muteUser" data-u="' + esc(u) + '" data-min="60"><i class="ti ti-volume-off"></i><span>Mute for 1 hour</span></button><button class="st-opt" data-act="muteUser" data-u="' + esc(u) + '" data-min="1440"><i class="ti ti-volume-off"></i><span>Mute for 24 hours</span></button>') +
+      '<button class="st-opt st-bad" data-act="kick" data-u="' + esc(u) + '"><i class="ti ti-user-x"></i><span>Remove from group</span></button></div>');
   };
   ACT.kick = function (el) {
     var u = el.getAttribute('data-u');
-    S.confirm('Remove this member from the group?', act(async function () { await S.api('/groups/' + G.id + '/members/' + u, 'DELETE'); S.closeSheet(); SO.manage({ id: G.id }); }));
+    S.confirm('Remove this member from the group?', act(async function () { await S.api('/groups/' + G.id + '/members/' + encodeURIComponent(u), 'DELETE'); S.closeSheet(); SO.manage({ id: G.id }); }));
   };
   ACT.delGroup = function () { S.confirm('Delete this group for everyone? This cannot be undone.', act(async function () { await S.api('/groups/' + G.id, 'DELETE'); S.go('groups'); })); };
   ACT.leaveGroup = function () { S.confirm('Leave this group?', act(async function () { await S.api('/groups/' + G.id + '/leave', 'POST'); S.go('groups'); })); };

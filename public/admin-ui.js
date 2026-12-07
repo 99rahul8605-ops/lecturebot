@@ -12,7 +12,11 @@
   var CONTENT = [['batch', 'Batch', '#FFD9C2'], ['subject', 'Subject', '#CDEBDD'], ['chapter', 'Chapter', '#DCD6F7'], ['unit', 'Unit', '#CFE6F5']];
   var MANAGE = [['manage', 'Manage content', 'ti-list'], ['premium', 'Premium access', 'ti-crown'], ['coupons', 'Coupons', 'ti-ticket'], ['admins', 'Admins & permissions', 'ti-shield']];
   var allowed = function (n) { return typeof _adminTabAllowed === 'function' ? !!_adminTabAllowed(n) : true; };
-  var esc = function (s) { return String(s).replace(/&/g, '&amp;'); };
+  var esc = function (s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  };
 
   function dashHtml() {
     var h = '<div class="ad-top"><h1 class="ad-h1">Admin</h1><span class="ad-role">' + ((typeof isOwner !== 'undefined' && isOwner) ? 'Super admin' : 'Admin') + '</span></div>';
@@ -20,10 +24,10 @@
     if (hasLec || cont.length) {
       h += '<div class="ad-lbl">Add content</div>';
       if (hasLec) h += '<button class="ad-big" onclick="AdminUI.go(\'lecture\')"><span class="ad-p ad-p-lg"><i class="ti ti-plus"></i></span><span class="ad-big-t"><b>Add Lecture</b><small>Bot link + notes</small></span></button>';
-      if (cont.length) h += '<div class="ad-grid">' + cont.map(function (c) { return '<button class="ad-k" style="background:' + c[2] + '" onclick="AdminUI.go(\'' + c[0] + '\')"><span class="ad-p"><i class="ti ti-plus"></i></span>' + c[1] + '</button>'; }).join('') + '</div>';
+      if (cont.length) h += '<div class="ad-grid">' + cont.map(function (c) { return '<button class="ad-k" style="background:' + esc(c[2]) + '" onclick="AdminUI.go(\'' + esc(c[0]) + '\')"><span class="ad-p"><i class="ti ti-plus"></i></span>' + esc(c[1]) + '</button>'; }).join('') + '</div>';
     }
     var rows = MANAGE.filter(function (r) { return allowed(r[0]); });
-    if (rows.length) h += '<div class="ad-lbl">Manage</div><div class="ad-rows">' + rows.map(function (r) { return '<button class="ad-r" onclick="AdminUI.go(\'' + r[0] + '\')"><span class="ad-p"><i class="ti ' + r[2] + '"></i></span><span class="ad-r-t">' + esc(r[1]) + '</span><i class="ti ti-chevron-right"></i></button>'; }).join('') + '</div>';
+    if (rows.length) h += '<div class="ad-lbl">Manage</div><div class="ad-rows">' + rows.map(function (r) { return '<button class="ad-r" onclick="AdminUI.go(\'' + esc(r[0]) + '\')"><span class="ad-p"><i class="ti ' + esc(r[2]) + '"></i></span><span class="ad-r-t">' + esc(r[1]) + '</span><i class="ti ti-chevron-right"></i></button>'; }).join('') + '</div>';
     return h;
   }
 

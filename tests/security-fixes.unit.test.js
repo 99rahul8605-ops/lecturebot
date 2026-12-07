@@ -1,0 +1,128 @@
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+
+describe("Root Security Fixes — Crypto, Auth & Error Middleware", () => {
+  it("uses distinct keys across domains and fails closed on unsealed messages by default", () => {
+    const security = require("../security");
+    const kChat = security.deriveKey("chat-aes-v1");
+    const kHandle = security.deriveKey("member-handle-v1");
+    assert.ok(Buffer.isBuffer(kChat) && kChat.length === 32);
+    assert.ok(!kChat.equals(kHandle), "chat key and handle key must not match");
+
+    const sealed = security.seal("secret study chat");
+    assert.equal(security.isSealed(sealed), true);
+    assert.equal(security.open(sealed), "secret study chat");
+
+    assert.equal(security.isSealed("legacy plaintext"), false);
+    assert.equal(security.open("legacy plaintext"), "[message unavailable]");
+    assert.equal(security.open("legacy plaintext", { allowLegacyPlaintext: true }), "legacy plaintext");
+  });
+
+  it("masks 5xx string and object errors via hideServerErrors and expressErrorHandler", () => {
+    const security = require("../security");
+    const mw = security.hideServerErrors;
+    let payload = null;
+    const fakeRes = {
+      statusCode: 500,
+      json(body) { payload = body; return this; },
+    };
+    mw({}, fakeRes, () => {});
+    fakeRes.json({ error: "MongoTimeoutError: internal URI", code: "DB_DOWN", message: "stack leak" });
+    assert.equal(payload.error.message, "Server error");
+
+    let errStatus = 0;
+    let errBody = null;
+    const errRes = {
+      headersSent: false,
+      status(code) { errStatus = code; return this; },
+      json(body) { errBody = body; return this; },
+    };
+    security.expressErrorHandler({ type: "entity.parse.failed" }, {}, errRes, () => {});
+    assert.equal(errStatus, 400);
+    assert.equal(errBody.error, "Invalid JSON payload");
+
+    security.expressErrorHandler({ status: 413, message: "entity too large" }, {}, errRes, () => {});
+    assert.equal(errStatus, 413);
+    assert.equal(errBody.error, "Request body too large");
+  });
+});
+
+describe("Root Security Fixes — Media Header Bomb Protection", () => {
+  it("rejects absurd PNG/GIF/JPEG header dimensions before Jimp decoding", async () => {
+    const { sanitizeImageBuffer, inspectImageDimensions } = require("../lib/doubt-media");
+    // Minimal 10000x10000 PNG IHDR header (exceeds MAX_INPUT_PIXEL_SIDE=8000)
+    const pngBomb = Buffer.alloc(32);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngBomb, 0);
+    pngBomb.writeUInt32BE(13, 8);
+    pngBomb.write("IHDR", 12, "ascii");
+    pngBomb.writeUInt32BE(10000, 16);
+    pngBomb.writeUInt32BE(10000, 20);
+
+    assert.deepEqual(inspectImageDimensions(pngBomb, "png"), { width: 10000, height: 10000 });
+    let jimpCalled = false;
+    const mockJimp = { read: async () => { jimpCalled = true; throw new Error("should not reach Jimp"); } };
+    await assert.rejects(() => sanitizeImageBuffer(pngBomb, undefined, mockJimp), (e) => e.status === 400);
+    assert.equal(jimpCalled, false, "Jimp.read must never run on oversized image headers");
+  });
+});
+
+describe("Root Security Fixes — Models, Study Isolation & Moderation", () => {
+  it("enforces non-negative prices/costs on Batch and ciphertext/moderation fields on Study", () => {
+    const Batch = require("../models/Course");
+    const { StudyGroup, StudyMessage } = require("../models/Study");
+    assert.deepEqual(Batch.schema.path("price").options.min, 0);
+    assert.deepEqual(Batch.schema.path("redeemCost24h").options.min, 1);
+    assert.deepEqual(Batch.schema.path("redeemCost7d").options.min, 1);
+    assert.ok(StudyGroup.schema.path("kickedUsers"), "kickedUsers missing");
+    assert.ok(StudyGroup.schema.path("mutedUsers"), "mutedUsers missing");
+    assert.ok(StudyMessage.schema.path("text").options.maxlength >= 2000);
+  });
+
+  it("requires active membership in roleOf and resolves members via opaque handles", () => {
+    const study = require("../routes/study")._test;
+    const g = {
+      _id: "507f1f77bcf86cd799439055",
+      ownerId: "111",
+      coAdmins: ["222"],
+      members: [{ userId: "111" }],
+    };
+    assert.equal(study.roleOf(g, "111"), "admin");
+    assert.equal(study.roleOf(g, "222"), null, "non-member stale coAdmin must not retain coadmin role");
+    const h = study.handleOf(g._id, "111");
+    assert.equal(h.includes("111"), false);
+    assert.equal(study.resolveGroupMemberUid(g, h), "111");
+    assert.equal(study.resolveGroupMemberUid(g, "111"), null, "raw UID lookup must be rejected");
+  });
+
+  it("blocks sub-admins without banUsers permission from banning via doubt moderation", async () => {
+    const doubtsRouter = require("../routes/doubts");
+    const { StudyDoubtReport } = require("../models/StudyDoubt");
+    const origFindById = StudyDoubtReport.findById;
+    StudyDoubtReport.findById = async () => ({
+      _id: "507f1f77bcf86cd799439099",
+      targetType: "doubt",
+      doubtId: "507f1f77bcf86cd799439012",
+      commentId: "",
+      targetAuthorId: "555",
+      reason: "spam",
+    });
+    doubtsRouter.setDoubtHooks({
+      isOwner: (uid) => String(uid) === "1",
+      isBanMod: (uid) => String(uid) === "1",
+      canProtectAdmin: () => false,
+    });
+    try {
+      await assert.rejects(
+        () => doubtsRouter._test.applyModerationAction({
+          reportId: "507f1f77bcf86cd799439099",
+          action: "ban",
+          actorId: "2",
+          actorName: "PanelMod",
+        }),
+        (e) => e.status === 403
+      );
+    } finally {
+      StudyDoubtReport.findById = origFindById;
+    }
+  });
+});

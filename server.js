@@ -377,7 +377,7 @@ async function grantAdsFreeAccess(userId, days, grantKey = '') {
   let expiresAt;
 
   if (grantKey) {
-    const key = String(grantKey);
+    const key = typeof grantKey === 'object' ? String(grantKey.grantKey || '') : String(grantKey);
     const rec = await AdsFreeSubscription.findOneAndUpdate(
       { userId: uid },
       [
@@ -593,6 +593,19 @@ const razorpayOrderSchema = new mongoose.Schema({
 });
 const RazorpayOrder = mongoose.model("RazorpayOrder", razorpayOrderSchema);
 
+const manualPaymentRequestSchema = new mongoose.Schema({
+  reqId: { type: String, required: true, unique: true },
+  batchId: { type: String, required: true },
+  userId: { type: String, required: true },
+  txnId: { type: String, required: true },
+  amount: { type: Number, default: null },
+  status: { type: String, enum: ["pending", "approved", "rejected"], default: "pending" },
+  handledBy: { type: String, default: "" },
+  createdAt: { type: Date, default: Date.now },
+  handledAt: { type: Date, default: null },
+});
+const ManualPaymentRequest = mongoose.model("ManualPaymentRequest", manualPaymentRequestSchema);
+
 
 function giveawayRulesText() {
   return [
@@ -615,14 +628,41 @@ function giveawayRulesText() {
   ].join("\n");
 }
 
-// ── MongoDB connect ───────────────────────────────────────────────────────────
-mongoose.connect(MONGO_URI).then(async () => {
-  console.log("MongoDB connected");
-  try { await mongoose.connection.collection("filerecords").dropIndex("expires_at_1"); } catch (e) {}
-  try { await mongoose.connection.collection("filerecords").updateMany({ expires_at: { $ne: null } }, { $set: { expires_at: null } }); } catch (e) {}
-  // Sync all MongoDB → SQLite on startup
-  await db.syncFromMongo(mongoose);
-}).catch((err) => { console.error("MongoDB error:", err.message); process.exit(1); });
+// Seal any historical plaintext StudyMessage / StudyGroup.pinned docs once at startup
+// so failing-closed security.open() never drops legacy group chats.
+async function sealLegacyStudyMessages() {
+  try {
+    const { StudyGroup, StudyMessage } = require("./models/Study");
+    const msgs = await StudyMessage.find({}).select("_id text reply").lean();
+    for (const m of msgs) {
+      const upd = {};
+      if (m.text && !security.isSealed(m.text)) upd.text = security.seal(m.text);
+      if (m.reply && m.reply.text && !security.isSealed(m.reply.text)) upd["reply.text"] = security.seal(m.reply.text);
+      if (Object.keys(upd).length) await StudyMessage.updateOne({ _id: m._id }, { $set: upd });
+    }
+    const groups = await StudyGroup.find({ "pinned.text": { $ne: "" } }).select("_id pinned").lean();
+    for (const g of groups) {
+      if (g.pinned && g.pinned.text && !security.isSealed(g.pinned.text)) {
+        await StudyGroup.updateOne({ _id: g._id }, { $set: { "pinned.text": security.seal(g.pinned.text) } });
+      }
+    }
+  } catch (e) {
+    console.error("Legacy chat encryption migration warning:", e.message);
+  }
+}
+
+let _mongoReadyPromise = null;
+function initMongoAndSync() {
+  if (_mongoReadyPromise) return _mongoReadyPromise;
+  _mongoReadyPromise = mongoose.connect(MONGO_URI).then(async () => {
+    console.log("MongoDB connected");
+    try { await mongoose.connection.collection("filerecords").dropIndex("expires_at_1"); } catch (e) {}
+    try { await mongoose.connection.collection("filerecords").updateMany({ expires_at: { $ne: null } }, { $set: { expires_at: null } }); } catch (e) {}
+    await db.syncFromMongo(mongoose);
+    await sealLegacyStudyMessages();
+  }).catch((err) => { console.error("MongoDB error:", err.message); process.exit(1); });
+  return _mongoReadyPromise;
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function getTodayIST() { const now = new Date(); return new Date(now.getTime() + 5.5*60*60*1000).toISOString().slice(0,10); }
@@ -656,7 +696,12 @@ function releaseVideoSlot(userId) {
   DailyVideoLimit.findOneAndUpdate({ userId }, { userId, count: newCount, resetDate: today }, { upsert: true }).catch(() => {});
 }
 
-function generateCode() { const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"; let c=""; for(let i=0;i<6;i++) c+=chars[Math.floor(Math.random()*chars.length)]; return c; }
+function generateCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+  let c = "";
+  for (let i = 0; i < 12; i++) c += chars[crypto.randomInt(chars.length)];
+  return c;
+}
 function getUniqueCode() { let c; do { c = generateCode(); } while (db.fileRecord.findByCode(c)); return c; }
 function getUniqueBatchCode() { let c; do { c = "B"+generateCode(); } while (db.bulkBatch.findByCode(c)); return c; }
 
@@ -958,9 +1003,10 @@ async function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 // twice. Resets on restart — if you need this to survive restarts, persist UTRs
 // used against a batch/user in SQLite/Mongo instead (e.g. a column on FileRecord-
 // style payment log) and check that table here too.
-const usedUTRs = new Set((() => { try { return db.settings.get("used_utrs", []) || []; } catch (_) { return []; } })());
+const usedUTRs = new Set((() => { try { return (db.settings.get("used_utrs", []) || []).map(u => String(u).toUpperCase()); } catch (_) { return []; } })());
+const pendingUTRs = new Set();
 function rememberUTR(txnId) {
-  usedUTRs.add(txnId);
+  usedUTRs.add(String(txnId).toUpperCase());
   try { db.settings.set("used_utrs", Array.from(usedUTRs).slice(-5000)); } catch (e) { console.error("Could not persist used UTR:", e.message); }
 }
 
@@ -1100,12 +1146,13 @@ app.use("/api", security.rateLimit({ name: "api", windowMs: 60000, max: 300 }));
 app.use(["/api/coupons/validate", "/api/pay-request", "/api/paytm/initiate", "/api/razorpay/create-order"], security.rateLimit({ name: "pay", windowMs: 60000, max: 12 }));
 app.use(["/api/study/groups/join", "/api/study/groups/preview"], security.rateLimit({ name: "grp-join", windowMs: 60000, max: 10, message: "Too many attempts. Wait a minute and try again." }));
 app.use(["/api/spin", "/api/access", "/api/rewards/redeem", "/api/rewards/redeem-referral-adsfree"], security.rateLimit({ name: "reward", windowMs: 60000, max: 40 }));
-app.use("/api/study", (req, res, next) => {
-  const max = req.method === "POST" && req.path === "/doubts/upload" ? 3 * 1024 * 1024 : 20 * 1024;
-  return security.limitBody(max)(req, res, next);
-});
-app.use(express.json({ limit: "10mb", verify: (req, res, buf) => { req.rawBody = buf; } }));
-app.use(express.urlencoded({ extended: true, limit: "10mb" }));
+app.use("/api/razorpay/webhook", express.json({ limit: "256kb", verify: (req, _res, buf) => { req.rawBody = buf; } }));
+app.use("/api/study/doubts/upload", express.json({ limit: "3mb" }));
+app.use("/api/study", express.json({ limit: "32kb" }));
+app.use("/api/pay-request", express.json({ limit: "3mb" }));
+app.use("/api/batches", express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "256kb" }));
+app.use(express.urlencoded({ extended: true, limit: "256kb" }));
 
 app.get("/health", (req, res) => {
   if (!security.isInternal(req)) return res.status(200).json({ status: "ok" });
@@ -1135,40 +1182,50 @@ app.get("/api/adsfree/status", (req, res) => {
 // called, but it's double-checked here too in case that ever changes).
 app.get("/api/maintenance/status", (req, res) => {
   const tg = security.getTgUser(req);
-  const userId = tg ? String(tg.id) : req.query.userId;
   const active = !!db.settings.get("maintenance_mode", false);
-  if (!active || (userId && isOwner(Number(userId)))) return apiOk(res, { show: false }, { service: "maintenance" });
+  if (!active) return apiOk(res, { show: false }, { service: "maintenance" });
+  if (!tg) return apiOk(res, { show: true }, { service: "maintenance" });
+  const userId = String(tg.id);
+  if (isOwner(Number(userId))) return apiOk(res, { show: false }, { service: "maintenance" });
   const allowed = db.settings.get("maintenance_allowlist", []);
-  const show = !allowed.includes(String(userId));
+  const show = !allowed.includes(userId);
   return apiOk(res, { show }, { service: "maintenance" });
 });
 
-// Generates the payment UPI QR server-side (so it's a real, shareable/downloadable HTTPS
-// URL — required for Telegram's native tg.downloadFile) and overlays public/logo.png in
-// the center. errorCorrectionLevel "H" (30% redundancy) keeps the code scannable even with
-// ~22% of the middle covered by the logo. If public/logo.png doesn't exist yet, falls back
-// to a plain QR with no logo — drop your logo file in at public/logo.png to enable this.
-app.get("/api/payment-qr", async (req, res) => {
+// Cache resized QR logo once instead of re-reading/decoding disk image on every request.
+let _cachedQrLogo = null;
+async function _getCachedQrLogo(logoSize) {
+  if (_cachedQrLogo && _cachedQrLogo.size === logoSize) return _cachedQrLogo.img;
+  const logoPath = path.join(__dirname, "public", "logo.png");
+  if (!fs.existsSync(logoPath)) return null;
+  const logoImg = await JimpLib.read(logoPath);
+  logoImg.resize({ w: logoSize, h: logoSize });
+  _cachedQrLogo = { size: logoSize, img: logoImg };
+  return logoImg;
+}
+
+const qrRateLimiter = security.rateLimit({ name: "qr", windowMs: 60000, max: 30 });
+app.get("/api/payment-qr", qrRateLimiter, async (req, res) => {
   try {
     if (!QRCode || !JimpLib) return res.status(503).send("QR generator not installed on server. Run: npm install qrcode jimp --save");
     if (!UPI_ID) return res.status(404).send("UPI_ID not configured");
-    const amount = req.query.amount ? Number(req.query.amount) : null;
+    const rawAmt = req.query.amount != null ? Number(req.query.amount) : null;
+    if (rawAmt !== null && (!Number.isFinite(rawAmt) || rawAmt <= 0 || rawAmt > 500000)) {
+      return res.status(400).send("Invalid amount");
+    }
     const note = (req.query.note || "Payment").toString().slice(0, 40);
 
     let upiStr = `upi://pay?pa=${encodeURIComponent(UPI_ID)}&pn=${encodeURIComponent(UPI_NAME || "Payment")}`;
-    if (amount && amount > 0) upiStr += `&am=${amount.toFixed(2)}`;
+    if (rawAmt && rawAmt > 0) upiStr += `&am=${rawAmt.toFixed(2)}`;
     upiStr += `&cu=INR&tn=${encodeURIComponent("Payment for " + note)}`;
 
     const qrBuffer = await QRCode.toBuffer(upiStr, { errorCorrectionLevel: "H", width: 500, margin: 1 });
     const qrImg = await JimpLib.read(qrBuffer);
 
-    const logoPath = path.join(__dirname, "public", "logo.png");
-    if (fs.existsSync(logoPath)) {
-      const logoImg = await JimpLib.read(logoPath);
-      const qrSize = qrImg.bitmap.width;
-      const logoSize = Math.floor(qrSize * 0.22);
-      logoImg.resize({ w: logoSize, h: logoSize });
-
+    const qrSize = qrImg.bitmap.width;
+    const logoSize = Math.floor(qrSize * 0.22);
+    const logoImg = await _getCachedQrLogo(logoSize);
+    if (logoImg) {
       const pad = Math.floor(logoSize * 0.12);
       const backdropSize = logoSize + pad * 2;
       const backdrop = new JimpLib({ width: backdropSize, height: backdropSize, color: 0xffffffff });
@@ -1303,39 +1360,56 @@ const autoFindFirstMissingNotes = courseRoutes.autoFindFirstMissingNotes;
 const autoDeleteLecture = courseRoutes.autoDeleteLecture;
 
 app.post("/api/pay-request", async (req, res) => {
+  let acquiredUtr = "";
   try {
-    // SECURITY: who is paying comes from the verified Telegram login, never from the request body; and the amount we
-    // expect is computed HERE from the real price + a validated coupon (the client's finalAmount/discountPct are ignored).
-    // Before this, anyone could pay Rs 1 and send finalAmount=1 to get a Rs 999 batch auto-approved.
+    if (PAYMENT_PROVIDER !== "bharatpe") return res.status(400).json({ error: "BharatPe checkout is not active" });
     const tgUser = getVerifiedTelegramCheckoutUser(req);
     if (!tgUser) return res.status(401).json({ error: "Open payment from the Telegram Mini App and try again" });
+    const userId = String(tgUser.id);
+    if (!isOwner(tgUser.id) && db.bannedUser.isBanned(userId)) return res.status(403).json({ error: "Account banned" });
+
     const body = req.body || {};
     const { batchId, screenshotBase64, couponCode } = body;
     const txnId = String(body.txnId || "").trim();
-    if (body.userId != null && String(body.userId) !== String(tgUser.id)) return res.status(403).json({ error: "Telegram user mismatch" });
-    if (txnId && !/^[A-Za-z0-9_-]{6,40}$/.test(txnId)) return res.status(400).json({ error: "Invalid transaction id" });
-    const userId = String(tgUser.id), firstName = tgUser.first_name || "", lastName = tgUser.last_name || "", username = tgUser.username || "";
+    const canonUtr = txnId.toUpperCase();
+    if (body.userId != null && String(body.userId) !== userId) return res.status(403).json({ error: "Telegram user mismatch" });
     if (!batchId || !txnId) return res.status(400).json({ error: "Missing fields" });
+    if (!/^[A-Za-z0-9_-]{6,40}$/.test(txnId)) return res.status(400).json({ error: "Invalid transaction id" });
+
+    let screenshotBuf = null;
+    if (screenshotBase64) {
+      const { decodeImageBase64 } = require("./lib/doubt-media");
+      try {
+        screenshotBuf = decodeImageBase64(screenshotBase64, 2 * 1024 * 1024);
+      } catch (imgErr) {
+        return res.status(imgErr.status || 400).json({ error: imgErr.message });
+      }
+    }
+
+    const firstName = tgUser.first_name || "", lastName = tgUser.last_name || "", username = tgUser.username || "";
     const info = getProductInfo(batchId);
     const batchName = info.name;
     const origPrice = info.price != null ? `₹${info.price}` : "N/A";
     let pricing = null;
     try { pricing = resolveTrustedCheckoutAmount(batchId, couponCode); }
-    catch (e) { if (e.code !== "INVALID_AMOUNT") return res.status(400).json({ error: e.message }); }   // no price set => manual review only
+    catch (e) { if (e.code !== "INVALID_AMOUNT") return res.status(400).json({ error: e.message }); }
     const expectedAmount = pricing ? pricing.amount : null;
     let priceLine = `💰 Amount: <b>${esc(origPrice)}</b>`;
     if (pricing && pricing.couponCode && pricing.discountPct) priceLine = `💰 Original: <b>${esc(origPrice)}</b>\n🎟 Coupon: <code>${esc(pricing.couponCode)}</code> (${esc(String(pricing.discountPct))}% off)\n✅ Final: <b>₹${esc(String(pricing.amount))}</b>`;
     if (!PAYMENT_GROUP_ID) return res.status(500).json({ error: "PAYMENT_GROUP_ID not configured" });
 
-    // ── Try auto-verifying the UTR against BharatPe via DevPort before bothering an admin ──
-    const alreadyUsed = usedUTRs.has(txnId);
+    if (pendingUTRs.has(canonUtr)) return res.status(409).json({ error: "This UTR is already being verified" });
+    pendingUTRs.add(canonUtr);
+    acquiredUtr = canonUtr;
+
+    const alreadyUsed = usedUTRs.has(canonUtr) || usedUTRs.has(txnId);
     const verify = alreadyUsed ? { ok: false, reason: "utr_reused" } : await verifyBharatPePayment(txnId);
     const amountMatches = verify.ok && expectedAmount != null && verify.amount != null && Math.abs(verify.amount - expectedAmount) <= PAYMENT_AMOUNT_TOLERANCE;
     const autoApprove = verify.ok && verify.verified && verify.found && verify.status === "SUCCESS" && amountMatches;
 
     let verifyLine;
     if (alreadyUsed) verifyLine = `🔍 Verify: ⚠️ UTR already used earlier`;
-    else if (!verify.ok) verifyLine = `🔍 Verify: ⚠️ ${verify.reason === "not_configured" ? "DevPort not configured" : "could not verify (" + (verify.reason || "error") + ")"}`;
+    else if (!verify.ok) verifyLine = `🔍 Verify: ⚠️ ${verify.reason === "not_configured" ? "DevPort not configured" : "could not verify (" + esc(verify.reason || "error") + ")"}`;
     else if (!verify.found) verifyLine = `🔍 Verify: ❌ Not found on BharatPe`;
     else if (!verify.verified || verify.status !== "SUCCESS") verifyLine = `🔍 Verify: ⚠️ Found but status is ${esc(verify.status||"unknown")}`;
     else if (!amountMatches) verifyLine = `🔍 Verify: ⚠️ Amount mismatch (paid ₹${esc(String(verify.amount))}, expected ₹${esc(String(expectedAmount))})`;
@@ -1344,26 +1418,31 @@ app.post("/api/pay-request", async (req, res) => {
     const caption = `💸 <b>New Payment Request!</b>\n\n👤 <b>${esc(firstName)}${lastName?" "+esc(lastName):""}</b>\n🆔 UID: <code>${esc(userId)}</code>\n📱 @${esc(username||"N/A")}\n\n📚 Batch: <b>${esc(batchName)}</b>\n${priceLine}\n🔖 UTR: <code>${esc(txnId)}</code>\n${verifyLine}`;
 
     if (autoApprove) {
-      rememberUTR(txnId);
+      rememberUTR(canonUtr);
       try {
-        const batch = await grantBatchAccess(batchId, userId);
-        await bot.sendMessage(parseInt(userId), `✅ <b>Payment Verified & Approved!</b>\n\nAccess to <b>${esc(batch?.name||batchName)}</b> unlocked! 🚀`, { parse_mode:"HTML", reply_markup:{ inline_keyboard:[[{text:"📚 Open App",web_app:{url:WEB_URL}}]] } }).catch(()=>{});
+        const batch = await grantBatchAccess(batchId, userId, `bharatpe:${canonUtr}`);
+        await bot.sendMessage(parseInt(userId, 10), `✅ <b>Payment Verified & Approved!</b>\n\nAccess to <b>${esc(batch?.name||batchName)}</b> unlocked! 🚀`, { parse_mode:"HTML", reply_markup:{ inline_keyboard:[[{text:"📚 Open App",web_app:{url:WEB_URL}}]] } }).catch(()=>{});
         const autoCaption = `${caption}\n\n✅ <b>AUTO-APPROVED</b> (BharatPe verified)`;
-        if (screenshotBase64) { const buf = Buffer.from(screenshotBase64.replace(/^data:image\/\w+;base64,/,""),"base64"); await bot.sendPhoto(PAYMENT_GROUP_ID, buf, { caption: autoCaption, parse_mode:"HTML", filename:`payment_${userId}.jpg` }); }
+        if (screenshotBuf) await bot.sendPhoto(PAYMENT_GROUP_ID, screenshotBuf, { caption: autoCaption, parse_mode:"HTML" }, { filename:`payment_${userId}.jpg` });
         else await bot.sendMessage(PAYMENT_GROUP_ID, autoCaption, { parse_mode:"HTML" });
         return res.json({ success: true, autoApproved: true });
       } catch (err) {
         console.error("Auto-approve grant error:", err.message);
-        // fall through to manual review below if granting access failed
       }
     }
 
-    // ── Manual review fallback — same as before, plus the verification line above ──
-    const kb = { inline_keyboard: [[{ text: "✅ Approve", callback_data: `pay_approve_${batchId}_${userId}` },{ text: "❌ Reject", callback_data: `pay_reject_${batchId}_${userId}` }]] };
-    if (screenshotBase64) { const buf = Buffer.from(screenshotBase64.replace(/^data:image\/\w+;base64,/,""),"base64"); await bot.sendPhoto(PAYMENT_GROUP_ID, buf, { caption, parse_mode:"HTML", filename:`payment_${userId}.jpg`, reply_markup: kb }); }
+    const reqId = crypto.randomBytes(8).toString("hex");
+    await ManualPaymentRequest.create({ reqId, batchId: String(batchId), userId, txnId: canonUtr, amount: expectedAmount, status: "pending" });
+    const kb = { inline_keyboard: [[{ text: "✅ Approve", callback_data: `pay_approve_${reqId}` },{ text: "❌ Reject", callback_data: `pay_reject_${reqId}` }]] };
+    if (screenshotBuf) await bot.sendPhoto(PAYMENT_GROUP_ID, screenshotBuf, { caption, parse_mode:"HTML", reply_markup: kb }, { filename:`payment_${userId}.jpg` });
     else await bot.sendMessage(PAYMENT_GROUP_ID, caption, { parse_mode:"HTML", reply_markup: kb });
     res.json({ success: true, autoApproved: false });
-  } catch (err) { console.error("Payment request error:", err.message); res.status(500).json({ error: err.message }); }
+  } catch (err) {
+    console.error("Payment request error:", err.message);
+    res.status(500).json({ error: "Payment request failed" });
+  } finally {
+    if (acquiredUtr) pendingUTRs.delete(acquiredUtr);
+  }
 });
 
 // ── DevPort-style response envelope ─────────────────────────────────────────────
@@ -1417,30 +1496,40 @@ app.post("/api/paytm/callback", async (req, res) => {
   const orderId = params.ORDERID;
   const resultPage = (ok, msg) => res.send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:system-ui,sans-serif;background:#0f1115;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center;padding:24px}a{color:#f59e0b}</style></head><body><div><h2>${ok?"✅ Payment "+esc(msg||"Successful"):"❌ "+esc(msg||"Payment Failed")}</h2><p><a href="${esc(WEB_URL||"/")}">Tap here to return to the app</a></p></div></body></html>`);
   try {
-    if (!orderId) return resultPage(false, "Invalid callback");
-    const order = await PaytmOrder.findOne({ orderId });
-    if (!order) return resultPage(false, "Order not found");
-    if (order.status === "success") return resultPage(true, "Already Verified"); // idempotent — Paytm may hit this more than once
-
-    if (PaytmChecksum) {
-      const receivedChecksum = params.CHECKSUMHASH;
-      const toVerify = { ...params }; delete toVerify.CHECKSUMHASH;
-      const valid = receivedChecksum ? await PaytmChecksum.verifySignature(toVerify, PAYTM_MERCHANT_KEY, receivedChecksum) : false;
-      if (!valid) { console.error(`Paytm callback checksum mismatch for order ${orderId}`); return resultPage(false, "Verification Failed"); }
+    if (PAYMENT_PROVIDER !== "paytm" || !PaytmChecksum || !PAYTM_MERCHANT_KEY) {
+      return resultPage(false, "Payment verification unavailable");
+    }
+    if (typeof orderId !== "string" || !/^[A-Za-z0-9_-]{4,64}$/.test(orderId)) {
+      return resultPage(false, "Invalid callback");
+    }
+    const receivedChecksum = typeof params.CHECKSUMHASH === "string" ? params.CHECKSUMHASH : "";
+    const toVerify = { ...params }; delete toVerify.CHECKSUMHASH;
+    const valid = receivedChecksum ? await PaytmChecksum.verifySignature(toVerify, PAYTM_MERCHANT_KEY, receivedChecksum) : false;
+    if (!valid) {
+      console.error(`Paytm callback checksum mismatch for order ${orderId}`);
+      return resultPage(false, "Verification Failed");
     }
 
-    // Authoritative check — via DevPort, don't trust the callback body alone
+    const order = await PaytmOrder.findOne({ orderId });
+    if (!order) return resultPage(false, "Order not found");
+    if (order.status === "success") return resultPage(true, "Already Verified");
+
     const status = await verifyPaytmPayment(orderId);
     const amountMatches = status.ok && status.amount != null && Math.abs(status.amount - order.amount) <= PAYMENT_AMOUNT_TOLERANCE;
     const confirmed = status.ok && status.verified && status.found && status.status === "TXN_SUCCESS" && amountMatches;
     if (confirmed) {
-      order.status = "success"; order.txnId = status.txnId || params.TXNID || ""; await order.save();
-      const batch = await grantBatchAccess(order.batchId, order.userId);
-      await bot.sendMessage(parseInt(order.userId), `✅ <b>Payment Verified & Approved!</b>\n\nAccess to <b>${esc(batch?.name||order.batchId)}</b> unlocked! 🚀`, { parse_mode:"HTML", reply_markup:{ inline_keyboard:[[{text:"📚 Open App",web_app:{url:WEB_URL}}]] } }).catch(()=>{});
-      if (PAYMENT_GROUP_ID) bot.sendMessage(PAYMENT_GROUP_ID, `💸 <b>Paytm Payment Received</b>\n\n${formatPayerLine(order)}\n🆔 UID: <code>${esc(order.userId)}</code>\n📚 Batch: <b>${esc(batch?.name||order.batchId)}</b>\n💰 Amount: <b>₹${esc(String(status.amount))}</b>\n🔖 Paytm Txn: <code>${esc(order.txnId)}</code>\n💳 Mode: ${esc(status.paymentMode||"N/A")} via ${esc(status.gatewayName||"N/A")}\n\n✅ <b>AUTO-APPROVED</b> (verified via DevPort)`, { parse_mode:"HTML" }).catch(()=>{});
+      const claimed = await PaytmOrder.findOneAndUpdate(
+        { orderId, status: { $ne: "success" } },
+        { $set: { status: "success", txnId: String(status.txnId || params.TXNID || "") } },
+        { new: true }
+      );
+      if (!claimed) return resultPage(true, "Already Verified");
+      const batch = await grantBatchAccess(claimed.batchId, claimed.userId, `paytm:${orderId}`);
+      await bot.sendMessage(parseInt(claimed.userId, 10), `✅ <b>Payment Verified & Approved!</b>\n\nAccess to <b>${esc(batch?.name||claimed.batchId)}</b> unlocked! 🚀`, { parse_mode:"HTML", reply_markup:{ inline_keyboard:[[{text:"📚 Open App",web_app:{url:WEB_URL}}]] } }).catch(()=>{});
+      if (PAYMENT_GROUP_ID) bot.sendMessage(PAYMENT_GROUP_ID, `💸 <b>Paytm Payment Received</b>\n\n${formatPayerLine(claimed)}\n🆔 UID: <code>${esc(claimed.userId)}</code>\n📚 Batch: <b>${esc(batch?.name||claimed.batchId)}</b>\n💰 Amount: <b>₹${esc(String(status.amount))}</b>\n🔖 Paytm Txn: <code>${esc(claimed.txnId)}</code>\n💳 Mode: ${esc(status.paymentMode||"N/A")} via ${esc(status.gatewayName||"N/A")}\n\n✅ <b>AUTO-APPROVED</b> (verified via DevPort)`, { parse_mode:"HTML" }).catch(()=>{});
       return resultPage(true, "Successful");
     } else {
-      order.status = "failed"; await order.save();
+      await PaytmOrder.updateOne({ orderId, status: "pending" }, { $set: { status: "failed" } });
       if (PAYMENT_GROUP_ID) bot.sendMessage(PAYMENT_GROUP_ID, `⚠️ <b>Paytm Payment Failed/Unmatched</b>\n\n${formatPayerLine(order)}\n🆔 UID: <code>${esc(order.userId)}</code>\nOrder: <code>${esc(orderId)}</code>\nStatus: ${esc(status.status||"unknown")}`, { parse_mode:"HTML" }).catch(()=>{});
       return resultPage(false, status.status || "Payment Failed");
     }
@@ -1770,26 +1859,37 @@ app.post("/api/razorpay/webhook", async (req, res) => {
 // Cached briefly so we're not re-fetching it on every page load, but short
 // enough that we pick up any update Monetag pushes to the script fairly soon.
 let mnSdkCache = null; // { code, fetchedAt }
+let _mnSdkInFlight = null;
 const MN_SDK_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 app.get("/mn-sdk.js", async (req, res) => {
   res.set("Content-Type", "application/javascript");
+  res.set("X-Content-Type-Options", "nosniff");
   try {
     if (mnSdkCache && Date.now() - mnSdkCache.fetchedAt < MN_SDK_CACHE_TTL_MS) {
       return res.send(mnSdkCache.code);
     }
-    const upstream = await fetch("https://libtl.com/sdk.js");
-    const code = await upstream.text();
-    if (code) mnSdkCache = { code, fetchedAt: Date.now() };
+    if (!_mnSdkInFlight) {
+      _mnSdkInFlight = (async () => {
+        const upstream = await fetch("https://libtl.com/sdk.js", { signal: AbortSignal.timeout(8000) });
+        if (!upstream.ok) throw new Error(`Upstream HTTP ${upstream.status}`);
+        const ct = String(upstream.headers.get("content-type") || "");
+        if (ct && !/javascript|ecmascript|text\/plain/i.test(ct)) throw new Error("Unexpected SDK content-type");
+        const code = await upstream.text();
+        if (code.length > 512 * 1024) throw new Error("SDK response too large");
+        if (code) mnSdkCache = { code, fetchedAt: Date.now() };
+        return code;
+      })().finally(() => { _mnSdkInFlight = null; });
+    }
+    const code = await _mnSdkInFlight;
     res.send(code);
   } catch (err) {
     console.error("Monetag SDK proxy error:", err.message);
-    // Fall back to last known-good copy rather than breaking the watch-ad
-    // flow entirely if libtl.com is briefly unreachable.
     res.send(mnSdkCache ? mnSdkCache.code : "");
   }
 });
 
+app.use(security.expressErrorHandler);
 const noCacheStatic = (res, filePath) => {
   if (/\.(html|js|css)$/i.test(filePath)) {
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
@@ -1800,7 +1900,41 @@ app.get("*", (req, res) => {
   res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   res.sendFile(path.join(__dirname, "public", "index.html"));
 });
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+
+function _extractStartCodeFromField(v) {
+  const s = String(v == null ? "" : v).trim();
+  if (!s) return "";
+  const m = /[?&]start=([A-Za-z0-9_-]+)/.exec(s);
+  return m ? m[1] : s;
+}
+function canBotUserAccessCode(userId, code) {
+  if (isOwner(Number(userId)) || hasBotAdminPower(userId, "uploadLectures") || hasBotAdminPower(userId, "adminPanel")) return true;
+  const uid = String(userId);
+  let foundInAnyBatch = false;
+  let hasPermittedMatch = false;
+  for (const b of db.batch.getAll()) {
+    const unlocked = b.isPublic === true && (!b.isPremium || (courseRoutes.hasPremiumAccess && courseRoutes.hasPremiumAccess(uid, b)));
+    for (const s of (b.subjects || [])) {
+      for (const c of (s.chapters || [])) {
+        const list = [...(c.lectures || [])];
+        for (const u of (c.units || [])) list.push(...(u.lectures || []));
+        for (const l of list) {
+          if (_extractStartCodeFromField(l.link) === code || _extractStartCodeFromField(l.notes) === code) {
+            foundInAnyBatch = true;
+            if (b.isPublic === true && !l.comingSoon && (unlocked || l.isDemo)) {
+              hasPermittedMatch = true;
+              break;
+            }
+          }
+        }
+        if (hasPermittedMatch) break;
+      }
+      if (hasPermittedMatch) break;
+    }
+    if (hasPermittedMatch) break;
+  }
+  return !foundInAnyBatch || hasPermittedMatch;
+}
 
 // ── Bulk sessions ─────────────────────────────────────────────────────────────
 const bulkSessions = new Map();
@@ -1826,16 +1960,21 @@ async function startBot() {
   studyRoutes.setBot(bot);
   const DOUBT_STORAGE_CHANNEL_ID = process.env.DOUBT_STORAGE_CHANNEL_ID ? parseInt(process.env.DOUBT_STORAGE_CHANNEL_ID, 10) : null;
   if (!DOUBT_STORAGE_CHANNEL_ID) console.warn("Warning: DOUBT_STORAGE_CHANNEL_ID not set — Doubt Community image uploads disabled.");
+  studyRoutes.setStudyHooks({
+    isBanned: (uid) => !isOwner(Number(uid)) && db.bannedUser.isBanned(String(uid)),
+  });
   studyRoutes.setDoubtHooks({
     ownerId: OWNER_ID,
     storageChannelId: Number.isFinite(DOUBT_STORAGE_CHANNEL_ID) ? DOUBT_STORAGE_CHANNEL_ID : null,
     webUrl: WEB_URL,
     isOwner: (uid) => isOwner(Number(uid)),
     isModerator: (uid) => hasBotAdminPower(uid, "banUsers") || hasBotAdminPower(uid, "adminPanel"),
+    isBanMod: (uid) => hasBotAdminPower(uid, "banUsers"),
     canProtectAdmin: (uid) => isOwner(Number(uid)) || !!(courseRoutes.isAnyAdmin && courseRoutes.isAnyAdmin(uid)),
-    isBanned: (uid) => db.bannedUser.isBanned(String(uid)),
+    isBanned: (uid) => !isOwner(Number(uid)) && db.bannedUser.isBanned(String(uid)),
     banUser: (uid, reason, by) => {
       db.bannedUser.ban({ userId: String(uid), reason, bannedBy: String(by) });
+      studyRoutes.clearLive && studyRoutes.clearLive(uid);
       deleteAllPendingVideosForUser(bot, parseInt(uid, 10)).catch(() => {});
     },
   });
@@ -1898,15 +2037,15 @@ async function startBot() {
         return;
       }
       if (param.startsWith("ref_")) {
-        const referrerId = param.replace("ref_","");
-        bot.sendMessage(chatId, `👋 Hello ${msg.from.first_name}!\n\nTap below to browse all lectures! 📚`, { reply_markup:{ inline_keyboard:[[{ text:"📚 Browse Lectures", web_app:{ url:WEB_URL } }]] } });
-        if (referrerId && referrerId !== String(userId)) {
+        const referrerId = param.slice(4);
+        bot.sendMessage(chatId, `👋 Hello ${msg.from.first_name || "Student"}!\n\nTap below to browse all lectures! 📚`, { reply_markup:{ inline_keyboard:[[{ text:"📚 Browse Lectures", web_app:{ url:WEB_URL } }]] } });
+        if (/^\d+$/.test(referrerId) && referrerId !== String(userId)) {
           try {
             const r = await fetch(`http://localhost:${PORT}/api/refer/record`, { method:"POST", headers:{"Content-Type":"application/json","x-internal-token":security.INTERNAL_TOKEN}, body: JSON.stringify({ referrerId, referredId: String(userId), isNewUser }) });
             const d = await r.json();
             if (d.isNew) {
               const s = await (await fetch(`http://localhost:${PORT}/api/refer/stats/${referrerId}`, { headers: { "x-internal-token": security.INTERNAL_TOKEN } })).json();
-              bot.sendMessage(parseInt(referrerId), `🎉 <b>New Referral!</b>\n\n${msg.from.first_name} joined using your link!\n⭐ <b>+5 Points!</b> Total: <b>${s.points}</b>`, { parse_mode:"HTML" }).catch(() => {});
+              bot.sendMessage(parseInt(referrerId, 10), `🎉 <b>New Referral!</b>\n\n${esc(msg.from.first_name || "A student")} joined using your link!\n⭐ <b>+5 Points!</b> Total: <b>${s.points}</b>`, { parse_mode:"HTML" }).catch(() => {});
             }
           } catch (_) {}
         }
@@ -1914,24 +2053,19 @@ async function startBot() {
       }
 
       if (param.startsWith("give_")) {
-        const inviterId = param.replace("give_","");
-        bot.sendMessage(chatId, `👋 Hello ${msg.from.first_name}!\n\nTap below to browse all lectures! 📚`, { reply_markup:{ inline_keyboard:[[{ text:"📚 Browse Lectures", web_app:{ url:WEB_URL } }]] } });
-        if (inviterId && inviterId !== String(userId)) {
+        const inviterId = param.slice(5);
+        bot.sendMessage(chatId, `👋 Hello ${msg.from.first_name || "Student"}!\n\nTap below to browse all lectures! 📚`, { reply_markup:{ inline_keyboard:[[{ text:"📚 Browse Lectures", web_app:{ url:WEB_URL } }]] } });
+        if (/^\d+$/.test(inviterId) && inviterId !== String(userId)) {
           try {
             const giveaway = await getActiveGiveaway();
             if (giveaway && isNewUser) {
-              const inviterNum = parseInt(inviterId, 10);
+              const inviterNum = Number(inviterId);
               const isParticipant = await GiveawayParticipant.findOne({ giveawayId: giveaway._id, userId: inviterNum });
-              // Only counts if the inviter is an actual participant, and only ONE invite
-              // record can ever exist per invitee (unique index) — no double counting.
-              // It stays "pending" here; it only turns into a real point once this user
-              // watches their first lecture (see routes/course.js) — this is what filters
-              // out fake/inactive "joins" from actually counting toward the giveaway.
               if (isParticipant) {
                 try {
                   await GiveawayInvite.create({ giveawayId: giveaway._id, inviterId: inviterNum, inviteeId: userId, status: "pending" });
-                  bot.sendMessage(inviterNum, `📥 <b>New Referral Received</b>\n\n${msg.from.first_name} has joined using your giveaway invite link.\nThis referral will be confirmed and added to your count once they watch their first lecture.`, { parse_mode:"HTML" }).catch(() => {});
-                } catch (dupErr) { /* already invited via this or another link — ignored, unique index blocks it */ }
+                  bot.sendMessage(inviterNum, `📥 <b>New Referral Received</b>\n\n${esc(msg.from.first_name || "A student")} has joined using your giveaway invite link.\nThis referral will be confirmed and added to your count once they watch their first lecture.`, { parse_mode:"HTML" }).catch(() => {});
+                } catch (dupErr) { /* duplicate blocked by unique index */ }
               }
             }
           } catch (_) {}
@@ -1944,10 +2078,11 @@ async function startBot() {
           const giveaway = await getActiveGiveaway();
           if (!giveaway) { bot.sendMessage(chatId, `⚠️ No giveaway is active right now.`); return; }
           const inviteLink = `https://t.me/${BOT_USERNAME}?start=give_${userId}`;
-          let participant = await GiveawayParticipant.findOne({ giveawayId: giveaway._id, userId });
-          if (!participant) {
-            participant = await GiveawayParticipant.create({ giveawayId: giveaway._id, userId, firstName: msg.from.first_name||"", username: msg.from.username||"" });
-          }
+          const participant = await GiveawayParticipant.findOneAndUpdate(
+            { giveawayId: giveaway._id, userId },
+            { $setOnInsert: { giveawayId: giveaway._id, userId, firstName: msg.from.first_name||"", username: msg.from.username||"" } },
+            { upsert: true, new: true }
+          );
           const { rank } = await giveawayRankOf(giveaway._id, userId);
           const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteLink)}&text=${encodeURIComponent("Join the giveaway and win prizes! 🎁")}`;
           const text = `✅ <b>You Have Successfully Joined the Giveaway</b>\n\n<b>Your Invite Link:</b>\n<code>${inviteLink}</code>\n\nConfirmed Invites: <b>${participant.invites}</b>   |   Current Rank: <b>#${rank}</b>\n\n` + giveawayRulesText();
@@ -1966,20 +2101,17 @@ async function startBot() {
           const batch = db.bulkBatch.findByCode(param);
           if (!batch) return bot.sendMessage(chatId, `❌ Link invalid or already used. Please request the files again from the app.`);
 
-          // ── SECURITY: user-binding check ──────────────────────────────────
-          // Temp bulk batches created by the multi-select (prefix ms_) are tied to the
-          // requesting student. If someone else gets hold of the link they must not receive
-          // the files, especially for premium lectures.
+          const isMsBatch = !!(batch.user_id && String(batch.user_id).startsWith("ms_"));
           const batchOwner = String(batch.user_id || '').replace(/^ms_/, '');
-          if (batch.user_id && batch.user_id.startsWith('ms_') && batchOwner && batchOwner !== String(userId)) {
+          if (isMsBatch && batchOwner && batchOwner !== String(userId)) {
             return bot.sendMessage(chatId, `❌ This link was generated for a different account. Please request the files from your own app.`);
           }
+          if (!isMsBatch && !canBotUserAccessCode(userId, param)) {
+            return bot.sendMessage(chatId, `🔒 This content requires batch access. Open the app to unlock it.`);
+          }
 
-          // ── Single-use: delete the temp batch immediately ─────────────────
-          // Even if delivery fails partway through, the code is consumed so it cannot be
-          // replayed. The user can always generate a fresh link from the app.
-          if (batch.user_id && batch.user_id.startsWith('ms_')) {
-            try { db.getDb().prepare('DELETE FROM bulk_batches WHERE batch_code=? COLLATE NOCASE').run(param); } catch (_) {}
+          if (isMsBatch) {
+            try { db.getDb().prepare('DELETE FROM bulk_batches WHERE batch_code=?').run(param); } catch (_) {}
           }
           let hasVideo = false, failedCount = 0, limitBlockedCount = 0, totalEvicted = 0;
           for (const f of batch.files) {
@@ -2030,6 +2162,7 @@ async function startBot() {
       try {
         const record = db.fileRecord.findByCode(param);
         if (!record) return bot.sendMessage(chatId, `File not found. Link may be invalid.`);
+        if (!canBotUserAccessCode(userId, param)) return bot.sendMessage(chatId, `🔒 This content requires batch access. Open the app to unlock it.`);
         const isVideo = record.file_type==="video"||record.file_type==="video_note";
         if (isVideo && db.fileRecord.isDeliveryActive(record.id, chatId, 6*60*60*1000)) return bot.sendMessage(chatId, `⚠️ This video was already delivered. You can request it again after 6 hours.`);
         if (isVideo && !bypassesDailyVideoLimit(userId)) {
@@ -2484,18 +2617,35 @@ async function startBot() {
     if (data.startsWith("pay_approve_")||data.startsWith("pay_reject_")) {
       if (!isOwner(userId)) return bot.answerCallbackQuery(query.id,{text:"❌ Not authorized"});
       const isApprove=data.startsWith("pay_approve_");
-      const parts=data.replace("pay_approve_","").replace("pay_reject_","").split("_");
-      const batchId=parts[0]; const targetUserId=parts[1];
+      const token=data.replace("pay_approve_","").replace("pay_reject_","");
+      let batchId="", targetUserId="", utrToMark="";
+      if (/^[a-f0-9]{16}$/i.test(token)) {
+        const claimed = await ManualPaymentRequest.findOneAndUpdate(
+          { reqId: token, status: "pending" },
+          { $set: { status: isApprove ? "approved" : "rejected", handledBy: String(userId), handledAt: new Date() } },
+          { new: true }
+        );
+        if (!claimed) return bot.answerCallbackQuery(query.id,{text:"ℹ️ Already handled"});
+        batchId = claimed.batchId; targetUserId = claimed.userId; utrToMark = claimed.txnId;
+      } else {
+        const parts = token.split("_");
+        batchId = parts[0]; targetUserId = parts[1];
+      }
       if (isApprove) {
         try {
-          const batch = await grantBatchAccess(batchId, targetUserId);
-          bot.sendMessage(parseInt(targetUserId),`✅ <b>Payment Approved!</b>\n\nAccess to <b>${esc(batch?.name||"the batch")}</b> unlocked! 🚀`,{parse_mode:"HTML",reply_markup:{inline_keyboard:[[{text:"📚 Open App",web_app:{url:WEB_URL}}]]}}).catch(()=>{});
-          await bot.editMessageCaption(`${query.message.caption||""}\n\n✅ <b>APPROVED</b> by ${esc(query.from.first_name||"Admin")}`,{chat_id:chatId,message_id:msgId,parse_mode:"HTML",reply_markup:{inline_keyboard:[]}}).catch(()=>bot.editMessageText(`${query.message.text||""}\n\n✅ <b>APPROVED</b>`,{chat_id:chatId,message_id:msgId,parse_mode:"HTML",reply_markup:{inline_keyboard:[]}}).catch(()=>{}));
+          if (utrToMark) rememberUTR(utrToMark);
+          const batch = await grantBatchAccess(batchId, targetUserId, utrToMark ? `manual:${utrToMark}` : "");
+          bot.sendMessage(parseInt(targetUserId, 10),`✅ <b>Payment Approved!</b>\n\nAccess to <b>${esc(batch?.name||"the batch")}</b> unlocked! 🚀`,{parse_mode:"HTML",reply_markup:{inline_keyboard:[[{text:"📚 Open App",web_app:{url:WEB_URL}}]]}}).catch(()=>{});
+          const capBase = esc(query.message?.caption||"");
+          const txtBase = esc(query.message?.text||"");
+          await bot.editMessageCaption(`${capBase}\n\n✅ <b>APPROVED</b> by ${esc(query.from.first_name||"Admin")}`,{chat_id:chatId,message_id:msgId,parse_mode:"HTML",reply_markup:{inline_keyboard:[]}}).catch(()=>bot.editMessageText(`${txtBase}\n\n✅ <b>APPROVED</b>`,{chat_id:chatId,message_id:msgId,parse_mode:"HTML",reply_markup:{inline_keyboard:[]}}).catch(()=>{}));
           await bot.answerCallbackQuery(query.id,{text:"✅ Approved!"});
         } catch(err){await bot.answerCallbackQuery(query.id,{text:"❌ Error: "+err.message});}
       } else {
-        bot.sendMessage(parseInt(targetUserId),`❌ <b>Payment Rejected</b>\n\nPlease contact support.`,{parse_mode:"HTML"}).catch(()=>{});
-        await bot.editMessageCaption(`${query.message.caption||""}\n\n❌ <b>REJECTED</b>`,{chat_id:chatId,message_id:msgId,parse_mode:"HTML",reply_markup:{inline_keyboard:[]}}).catch(()=>bot.editMessageText(`${query.message.text||""}\n\n❌ <b>REJECTED</b>`,{chat_id:chatId,message_id:msgId,parse_mode:"HTML",reply_markup:{inline_keyboard:[]}}).catch(()=>{}));
+        bot.sendMessage(parseInt(targetUserId, 10),`❌ <b>Payment Rejected</b>\n\nPlease contact support.`,{parse_mode:"HTML"}).catch(()=>{});
+        const capBase = esc(query.message?.caption||"");
+        const txtBase = esc(query.message?.text||"");
+        await bot.editMessageCaption(`${capBase}\n\n❌ <b>REJECTED</b>`,{chat_id:chatId,message_id:msgId,parse_mode:"HTML",reply_markup:{inline_keyboard:[]}}).catch(()=>bot.editMessageText(`${txtBase}\n\n❌ <b>REJECTED</b>`,{chat_id:chatId,message_id:msgId,parse_mode:"HTML",reply_markup:{inline_keyboard:[]}}).catch(()=>{}));
         await bot.answerCallbackQuery(query.id,{text:"❌ Rejected"});
       }
       return;
@@ -2514,11 +2664,13 @@ async function startBot() {
     if(data.startsWith("ban_")){
       if(!hasBotAdminPower(userId, 'banUsers')) return bot.answerCallbackQuery(query.id,{text:"❌ Not authorized"});
       const targetId=data.replace("ban_","");
+      if(!/^\d+$/.test(targetId) || isOwner(Number(targetId))) return bot.answerCallbackQuery(query.id,{text:"❌ Cannot ban this user"});
       if(!isOwner(userId) && courseRoutes.isAnyAdmin && courseRoutes.isAnyAdmin(targetId)) return bot.answerCallbackQuery(query.id,{text:"❌ Admin accounts can only be moderated by the owner"});
       try {
         db.bannedUser.ban({ userId: targetId, reason: "Suspicious activity (3+ lecture requests within 5 min)", bannedBy: String(userId) });
+        studyRoutes.clearLive && studyRoutes.clearLive(targetId);
         const deletedCount = await deleteAllPendingVideosForUser(bot, parseInt(targetId,10));
-        const baseText = query.message?.text || "";
+        const baseText = esc(query.message?.text || "");
         await bot.editMessageText(`${baseText}\n\n🚫 <b>BANNED</b> by ${esc(query.from.first_name||"Admin")}\n🗑️ ${deletedCount} video(s) deleted from their DM`, { chat_id: chatId, message_id: msgId, parse_mode: "HTML", reply_markup: { inline_keyboard: [] } }).catch(() => {});
         await bot.answerCallbackQuery(query.id,{text:"🚫 User banned"});
         bot.sendMessage(parseInt(targetId,10), `🚫 You have been banned from using this bot.\n\nContact the admin if you think this is a mistake.`).catch(() => {});
@@ -2533,8 +2685,8 @@ async function startBot() {
     if(isGroupChat(msg)||!isOwner(msg.from?.id)) return;
     const chatId=msg.chat.id; const code=match[1].trim();
     try {
-      if(db.fileRecord.deleteByCode(code,msg.from.id)){FileRecord.deleteOne({code:{$regex:new RegExp(`^${code}$`,"i")},uploaded_by:msg.from.id}).catch(()=>{});return bot.sendMessage(chatId,`✅ File deleted!`);}
-      if(db.bulkBatch.deleteByCode(code,msg.from.id)){BulkBatch.deleteOne({batch_code:{$regex:new RegExp(`^${code}$`,"i")},user_id:msg.from.id}).catch(()=>{});return bot.sendMessage(chatId,`✅ Batch deleted!`);}
+      if(db.fileRecord.deleteByCode(code,msg.from.id)){FileRecord.deleteOne({code,uploaded_by:msg.from.id}).catch(()=>{});return bot.sendMessage(chatId,`✅ File deleted!`);}
+      if(db.bulkBatch.deleteByCode(code,msg.from.id)){BulkBatch.deleteOne({batch_code:code,user_id:msg.from.id}).catch(()=>{});return bot.sendMessage(chatId,`✅ Batch deleted!`);}
       bot.sendMessage(chatId,`Code not found.`);
     } catch(_){bot.sendMessage(chatId,`Deletion failed.`);}
   });
@@ -2546,10 +2698,12 @@ async function startBot() {
     const parts=match[1].trim().split(/\s+/);
     const targetId=parts.shift();
     const reason=parts.join(" ");
-    if(!targetId||isNaN(parseInt(targetId,10))) return bot.sendMessage(chatId,`Usage: /ban <userId> [reason]`);
+    if(!targetId||!/^\d+$/.test(targetId)) return bot.sendMessage(chatId,`Usage: /ban <numeric userId> [reason]`);
+    if(isOwner(Number(targetId))) return bot.sendMessage(chatId,`❌ Cannot ban the bot owner.`);
     if(!isOwner(msg.from?.id) && courseRoutes.isAnyAdmin && courseRoutes.isAnyAdmin(targetId)) return bot.sendMessage(chatId,`❌ Admin accounts can only be banned by the owner.`);
     try {
       db.bannedUser.ban({ userId: targetId, reason, bannedBy: String(msg.from.id) });
+      studyRoutes.clearLive && studyRoutes.clearLive(targetId);
       const deletedCount = await deleteAllPendingVideosForUser(bot, parseInt(targetId,10));
       bot.sendMessage(chatId,`🚫 User <code>${targetId}</code> has been banned.${reason?`\nReason: ${esc(reason)}`:""}\n🗑️ ${deletedCount} video(s) deleted from their DM`,{parse_mode:"HTML"});
     } catch(err){ console.error("ban error:",err.message); bot.sendMessage(chatId,`❌ Could not ban user.`); }
@@ -2560,6 +2714,7 @@ async function startBot() {
     if(isGroupChat(msg)||!hasBotAdminPower(msg.from?.id, 'banUsers')) return;
     const chatId=msg.chat.id;
     const targetId=match[1].trim();
+    if(!/^\d+$/.test(targetId)) return bot.sendMessage(chatId,`Usage: /unban <numeric userId>`);
     try {
       const removed=db.bannedUser.unban(targetId);
       bot.sendMessage(chatId, removed ? `✅ User <code>${targetId}</code> has been unbanned.` : `User <code>${targetId}</code> was not banned.`, {parse_mode:"HTML"});
@@ -2825,7 +2980,10 @@ async function startBot() {
         } else {
           Object.assign(job.batch.files[job.idx], patch);
           dirtyBatches.add(job.batch);
+          db.bulkBatch.updateFiles(job.batch.id, job.batch.files);
+          await BulkBatch.updateOne({ batch_code: job.batch.batch_code }, { $set: { files: job.batch.files } }).catch(()=>{});
         }
+        usedChannelIds.add(Number(channelMsgId));
         Object.assign(job.file, patch);
       };
 
@@ -2967,7 +3125,7 @@ async function startBot() {
               }
             }
 
-            if (method && candidates.length === 1) {
+            if (method && candidates.length === 1 && !usedChannelIds.has(Number(candidates[0].channel_msg_id))) {
               const cf = candidates[0];
               await persistJob(job, cf, cf.channel_msg_id);
               consumed.add(cf.channel_msg_id);
@@ -3505,6 +3663,10 @@ async function startBot() {
       const chatId=msg.chat.id; const userId=msg.from.id;
       const isPrivate=!!match[2]; const rawId=match[2]; const username=match[3]; const messageId=parseInt(match[4],10);
       const fromChatId=isPrivate?parseInt(`-100${rawId}`,10):`@${username}`;
+      const restrictedChatIds = new Set([STORAGE_CHANNEL_ID, process.env.DOUBT_STORAGE_CHANNEL_ID, PAYMENT_GROUP_ID, LOGS_GROUP_ID].filter(Boolean).map(String));
+      if (restrictedChatIds.has(String(fromChatId))) {
+        return bot.sendMessage(chatId, `🚫 Cannot import messages from internal system channels.`);
+      }
       const processing=await bot.sendMessage(chatId,`⏳ Fetching file...`);
       try {
         const forwarded=await bot.forwardMessage(chatId,fromChatId,messageId);
@@ -3551,9 +3713,12 @@ async function startBot() {
 
       const giveaway = await getActiveGiveaway();
       if (!giveaway) return;
-      const invite = await GiveawayInvite.findOne({ giveawayId: giveaway._id, inviteeId: inviteeNum, status: "confirmed" });
-      if (!invite) return; // this user's invite was never confirmed (or already reversed) — nothing to undo
-      invite.status = "reversed"; invite.reversedAt = new Date(); await invite.save();
+      const invite = await GiveawayInvite.findOneAndUpdate(
+        { giveawayId: giveaway._id, inviteeId: inviteeNum, status: "confirmed" },
+        { $set: { status: "reversed", reversedAt: new Date() } },
+        { new: true }
+      );
+      if (!invite) return; // never confirmed or already reversed
       const participant = await GiveawayParticipant.findOneAndUpdate(
         { giveawayId: giveaway._id, userId: invite.inviterId, invites: { $gt: 0 } },
         { $inc: { invites: -1 } },
@@ -3561,11 +3726,11 @@ async function startBot() {
       );
       const newCount = participant ? participant.invites : 0;
       const inviteeUser = await User.findOne({ userId: String(inviteeNum) }).catch(() => null);
-      const inviteeName = inviteeUser ? (inviteeUser.username ? `@${inviteeUser.username}` : (inviteeUser.firstName||`User ${inviteeNum}`)) : `User ${inviteeNum}`;
+      const inviteeName = esc(inviteeUser ? (inviteeUser.username ? `@${inviteeUser.username}` : (inviteeUser.firstName||`User ${inviteeNum}`)) : `User ${inviteeNum}`);
       bot.sendMessage(invite.inviterId, `⚠️ <b>Referral Update</b>\n\n${inviteeName} has left the required channel/group, so this referral has been removed from your count.\nUpdated Confirmed Invites: <b>${newCount}</b>`, { parse_mode:"HTML" }).catch(() => {});
       if (OWNER_ID) {
         const inviterUser = await User.findOne({ userId: String(invite.inviterId) }).catch(() => null);
-        const inviterName = inviterUser ? (inviterUser.username ? `@${inviterUser.username}` : (inviterUser.firstName||`User ${invite.inviterId}`)) : `User ${invite.inviterId}`;
+        const inviterName = esc(inviterUser ? (inviterUser.username ? `@${inviterUser.username}` : (inviterUser.firstName||`User ${invite.inviterId}`)) : `User ${invite.inviterId}`);
         bot.sendMessage(OWNER_ID, `📉 <b>Giveaway — Referral Reversed</b>\n\nInvitee: ${inviteeName} (<code>${inviteeNum}</code>) left a required channel/group.\nInviter: ${inviterName} (<code>${invite.inviterId}</code>)\nInviter's updated invite count: <b>${newCount}</b>`, { parse_mode:"HTML" }).catch(() => {});
       }
     } catch (err) { console.error("chat_member giveaway-reversal error:", err.message); }
@@ -3743,14 +3908,16 @@ async function startBot() {
   bot.onText(/\/participate/, async (msg) => {
     if (isGroupChat(msg)) return;
     const chatId = msg.chat.id; const userId = msg.from.id;
+    if (!isOwner(userId) && db.bannedUser.isBanned(String(userId))) return bot.sendMessage(chatId, `🚫 You have been banned from using this bot.`);
     try {
       const giveaway = await getActiveGiveaway();
       if (!giveaway) return bot.sendMessage(chatId, `⚠️ No giveaway is active right now.`);
       const inviteLink = `https://t.me/${BOT_USERNAME}?start=give_${userId}`;
-      let participant = await GiveawayParticipant.findOne({ giveawayId: giveaway._id, userId });
-      if (!participant) {
-        participant = await GiveawayParticipant.create({ giveawayId: giveaway._id, userId, firstName: msg.from.first_name||"", username: msg.from.username||"" });
-      }
+      const participant = await GiveawayParticipant.findOneAndUpdate(
+        { giveawayId: giveaway._id, userId },
+        { $setOnInsert: { giveawayId: giveaway._id, userId, firstName: msg.from.first_name||"", username: msg.from.username||"" } },
+        { upsert: true, new: true }
+      );
       const { rank } = await giveawayRankOf(giveaway._id, userId);
       const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteLink)}&text=${encodeURIComponent("Join the giveaway and win prizes! 🎁")}`;
       const text = `✅ <b>You Have Successfully Joined the Giveaway</b>\n\n<b>Your Invite Link:</b>\n<code>${inviteLink}</code>\n\nConfirmed Invites: <b>${participant.invites}</b>   |   Current Rank: <b>#${rank}</b>\n\n` + giveawayRulesText();
@@ -3762,6 +3929,7 @@ async function startBot() {
   bot.onText(/\/scoreboard/, async (msg) => {
     if (isGroupChat(msg)) return;
     const chatId = msg.chat.id;
+    if (!isOwner(msg.from?.id) && db.bannedUser.isBanned(String(msg.from?.id))) return bot.sendMessage(chatId, `🚫 You have been banned from using this bot.`);
     try {
       const giveaway = await getLatestGiveaway();
       if (!giveaway) return bot.sendMessage(chatId, `⚠️ No giveaway has been run yet.`);
@@ -3772,7 +3940,7 @@ async function startBot() {
       else {
         top.forEach((p,i) => {
           const medal = ["🥇","🥈","🥉"][i] || `${i+1}.`;
-          text += `${medal} ${giveawayDisplayName(p)} — <b>${p.invites}</b> confirmed invites\n`;
+          text += `${medal} ${esc(giveawayDisplayName(p))} — <b>${p.invites}</b> confirmed invites\n`;
         });
       }
       bot.sendMessage(chatId, text, { parse_mode:"HTML" });
@@ -3783,6 +3951,7 @@ async function startBot() {
   bot.onText(/\/myscore/, async (msg) => {
     if (isGroupChat(msg)) return;
     const chatId = msg.chat.id; const userId = msg.from.id;
+    if (!isOwner(userId) && db.bannedUser.isBanned(String(userId))) return bot.sendMessage(chatId, `🚫 You have been banned from using this bot.`);
     try {
       const giveaway = await getLatestGiveaway();
       if (!giveaway) return bot.sendMessage(chatId, `⚠️ No giveaway has been run yet.`);
@@ -3806,7 +3975,7 @@ async function startBot() {
       let text = `🏁 <b>GIVEAWAY — FINAL RESULTS</b>\n\n`;
       top10.forEach((p,i) => {
         const rank = i+1; const reward = giveawayRewardFor(rank);
-        text += `<b>Rank #${rank}</b> — ${giveawayDisplayName(p)} (${p.invites} confirmed invites)\nReward: ${reward}\n\n`;
+        text += `<b>Rank #${rank}</b> — ${esc(giveawayDisplayName(p))} (${p.invites} confirmed invites)\nReward: ${reward}\n\n`;
         bot.sendMessage(p.userId, `🎉 <b>Congratulations!</b>\n\nYou have finished <b>Rank #${rank}</b> in the giveaway with <b>${p.invites}</b> confirmed invites.\n\n<b>Your Reward:</b> ${reward}\n\nOur team will reach out to you shortly to arrange delivery of your reward.`, { parse_mode:"HTML" }).catch(() => {});
       });
       bot.sendMessage(chatId, text, { parse_mode:"HTML" });
@@ -3823,4 +3992,29 @@ async function startBot() {
   process.on("SIGINT", _shutdown);
 }
 
-startBot().catch((err)=>{console.error("Bot startup error:",err.message);process.exit(1);});
+async function boot() {
+  await initMongoAndSync();
+  const DOUBT_STORAGE_CHANNEL_ID = process.env.DOUBT_STORAGE_CHANNEL_ID ? parseInt(process.env.DOUBT_STORAGE_CHANNEL_ID, 10) : null;
+  studyRoutes.setStudyHooks({
+    isBanned: (uid) => !isOwner(Number(uid)) && db.bannedUser.isBanned(String(uid)),
+  });
+  studyRoutes.setDoubtHooks({
+    ownerId: OWNER_ID,
+    storageChannelId: Number.isFinite(DOUBT_STORAGE_CHANNEL_ID) ? DOUBT_STORAGE_CHANNEL_ID : null,
+    webUrl: WEB_URL,
+    isOwner: (uid) => isOwner(Number(uid)),
+    isModerator: (uid) => hasBotAdminPower(uid, "banUsers") || hasBotAdminPower(uid, "adminPanel"),
+    isBanMod: (uid) => hasBotAdminPower(uid, "banUsers"),
+    canProtectAdmin: (uid) => isOwner(Number(uid)) || !!(courseRoutes.isAnyAdmin && courseRoutes.isAnyAdmin(uid)),
+    isBanned: (uid) => !isOwner(Number(uid)) && db.bannedUser.isBanned(String(uid)),
+    banUser: (uid, reason, by) => {
+      db.bannedUser.ban({ userId: String(uid), reason, bannedBy: String(by) });
+      studyRoutes.clearLive && studyRoutes.clearLive(uid);
+      deleteAllPendingVideosForUser(bot, parseInt(uid, 10)).catch(() => {});
+    },
+  });
+  await new Promise((resolve) => app.listen(PORT, () => { console.log(`Server running on port ${PORT}`); resolve(); }));
+  await startBot();
+}
+
+boot().catch((err)=>{console.error("Server boot error:",err.message);process.exit(1);});

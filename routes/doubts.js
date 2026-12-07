@@ -71,6 +71,7 @@ let _hooks = {
   webUrl: "",
   isOwner: () => false,
   isModerator: () => false,
+  isBanMod: () => false,
   canProtectAdmin: () => false,
   isBanned: () => false,
   banUser: () => {},
@@ -112,16 +113,50 @@ function bumpUploadCountToday(uid) {
   }
 }
 
+// Per-entity async mutex queues to serialize concurrent votes, accepts, solves, and point adjustments.
+const _opLocks = new Map();
+function withEntityLock(key, fn) {
+  const prev = _opLocks.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const cleanup = next.finally(() => {
+    if (_opLocks.get(key) === cleanup) _opLocks.delete(key);
+  });
+  _opLocks.set(key, cleanup);
+  return next;
+}
+
 // ── Auth & Moderation Guards ────────────────────────────────────────────────
 function auth(req, res, next) {
   const u = security.getTgUser(req);
   if (!u) return res.status(401).json({ error: "Unauthorized" });
   req.uid = String(u.id);
+  if (_hooks.isBanned(req.uid)) return bad(res, "Your account is banned from using this app.", 403);
   req.tgName = cleanInput(u.first_name || u.username || "Student", 30, true) || "Student";
   next();
 }
 
 const isModUser = (uid) => !!(_hooks.isOwner(uid) || _hooks.isModerator(uid));
+
+async function ensureNotSuspended(req, res) {
+  if (_hooks.isBanned(req.uid)) {
+    bad(res, "Your account is banned from using this app.", 403);
+    return false;
+  }
+  if (isModUser(req.uid)) return true;
+  const prof = await StudyProfile.findOne({ userId: req.uid }).select("doubtSuspendedUntil doubtSuspendReason").lean();
+  if (prof && prof.doubtSuspendedUntil && new Date(prof.doubtSuspendedUntil).getTime() > Date.now()) {
+    const until = new Date(prof.doubtSuspendedUntil).toLocaleString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "numeric",
+      month: "short",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    bad(res, `Doubt access is suspended until ${until}${prof.doubtSuspendReason ? ` (${prof.doubtSuspendReason})` : ""}.`, 403);
+    return false;
+  }
+  return true;
+}
 
 async function ensureWriteAllowed(req, res) {
   if (_hooks.isBanned(req.uid)) {
@@ -278,25 +313,27 @@ async function toggleFollowUser(followerId, targetId) {
 
 async function adjustSolverPoints(userId, pointsDelta, solvedDelta) {
   if (!userId || (!pointsDelta && !solvedDelta)) return;
-  const prof = await StudyProfile.findOneAndUpdate(
-    { userId: String(userId) },
-    {
-      $setOnInsert: { userId: String(userId) },
-      $inc: { doubtPoints: pointsDelta, doubtsSolvedCount: solvedDelta },
-    },
-    { upsert: true, new: true }
-  );
-  if (prof && (prof.doubtPoints < 0 || prof.doubtsSolvedCount < 0)) {
-    await StudyProfile.updateOne(
-      { _id: prof._id },
+  return withEntityLock(`solver:${String(userId)}`, async () => {
+    const prof = await StudyProfile.findOneAndUpdate(
+      { userId: String(userId) },
       {
-        $set: {
-          doubtPoints: Math.max(0, prof.doubtPoints || 0),
-          doubtsSolvedCount: Math.max(0, prof.doubtsSolvedCount || 0),
-        },
-      }
+        $setOnInsert: { userId: String(userId) },
+        $inc: { doubtPoints: pointsDelta, doubtsSolvedCount: solvedDelta },
+      },
+      { upsert: true, new: true }
     );
-  }
+    if (prof && (prof.doubtPoints < 0 || prof.doubtsSolvedCount < 0)) {
+      await StudyProfile.updateOne(
+        { _id: prof._id },
+        {
+          $set: {
+            doubtPoints: Math.max(0, prof.doubtPoints || 0),
+            doubtsSolvedCount: Math.max(0, prof.doubtsSolvedCount || 0),
+          },
+        }
+      );
+    }
+  });
 }
 
 async function revokeDoubtSolutionReward(doubt) {
@@ -413,6 +450,9 @@ async function applyModerationAction({ reportId, action, actorId, actorName }) {
 
   const targetUid = String(report.targetAuthorId);
   const actorIsOwner = _hooks.isOwner(actorId);
+  if (action === "ban" && !actorIsOwner && !_hooks.isBanMod(actorId)) {
+    throw Object.assign(new Error("Ban permission is required to permanently ban users"), { status: 403 });
+  }
   const needsUserPenalty = action === "suspend24h" || action === "suspend7d" || action === "ban";
   if (needsUserPenalty && !actorIsOwner && _hooks.canProtectAdmin(targetUid)) {
     throw Object.assign(new Error("Admin accounts can only be moderated by the owner"), { status: 403 });
@@ -423,42 +463,44 @@ async function applyModerationAction({ reportId, action, actorId, actorName }) {
 
   let deletedTarget = false;
   if (action !== "ignore") {
-    if (report.targetType === "doubt") {
-      const doubt = await StudyDoubt.findById(report.doubtId);
-      if (doubt && !doubt.deleted) {
-        await revokeDoubtSolutionReward(doubt);
-        doubt.deleted = true;
-        doubt.deletedBy = String(actorId);
-        await doubt.save();
-        deletedTarget = true;
-        deleteChannelPhoto(doubt.image).catch(() => {});
-        const comments = await StudyDoubtComment.find({ doubtId: doubt._id, deleted: false }).lean();
-        if (comments.length) {
-          await StudyDoubtComment.updateMany({ doubtId: doubt._id, deleted: false }, { $set: { deleted: true, deletedBy: String(actorId) } });
-          for (const c of comments) deleteChannelPhoto(c.image).catch(() => {});
-        }
-      }
-    } else if (report.targetType === "comment" && isId(report.commentId)) {
-      const comment = await StudyDoubtComment.findById(report.commentId);
-      if (comment && !comment.deleted) {
-        if (comment.isSolution) {
-          const parentDoubt = await StudyDoubt.findById(comment.doubtId);
-          if (parentDoubt && String(parentDoubt.acceptedCommentId || "") === String(comment._id)) {
-            await revokeDoubtSolutionReward(parentDoubt);
-            parentDoubt.solved = false;
-            parentDoubt.solvedAt = null;
-            await parentDoubt.save();
+    await withEntityLock(`doubt:${String(report.doubtId)}`, async () => {
+      if (report.targetType === "doubt") {
+        const doubt = await StudyDoubt.findById(report.doubtId);
+        if (doubt && !doubt.deleted) {
+          await revokeDoubtSolutionReward(doubt);
+          doubt.deleted = true;
+          doubt.deletedBy = String(actorId);
+          await doubt.save();
+          deletedTarget = true;
+          deleteChannelPhoto(doubt.image).catch(() => {});
+          const comments = await StudyDoubtComment.find({ doubtId: doubt._id, deleted: false }).lean();
+          if (comments.length) {
+            await StudyDoubtComment.updateMany({ doubtId: doubt._id, deleted: false }, { $set: { deleted: true, deletedBy: String(actorId) } });
+            for (const c of comments) deleteChannelPhoto(c.image).catch(() => {});
           }
-          comment.isSolution = false;
         }
-        comment.deleted = true;
-        comment.deletedBy = String(actorId);
-        await comment.save();
-        deletedTarget = true;
-        deleteChannelPhoto(comment.image).catch(() => {});
-        await StudyDoubt.updateOne({ _id: comment.doubtId, commentCount: { $gt: 0 } }, { $inc: { commentCount: -1 } });
+      } else if (report.targetType === "comment" && isId(report.commentId)) {
+        const comment = await StudyDoubtComment.findById(report.commentId);
+        if (comment && !comment.deleted) {
+          if (comment.isSolution) {
+            const parentDoubt = await StudyDoubt.findById(comment.doubtId);
+            if (parentDoubt && String(parentDoubt.acceptedCommentId || "") === String(comment._id)) {
+              await revokeDoubtSolutionReward(parentDoubt);
+              parentDoubt.solved = false;
+              parentDoubt.solvedAt = null;
+              await parentDoubt.save();
+            }
+            comment.isSolution = false;
+          }
+          comment.deleted = true;
+          comment.deletedBy = String(actorId);
+          await comment.save();
+          deletedTarget = true;
+          deleteChannelPhoto(comment.image).catch(() => {});
+          await StudyDoubt.updateOne({ _id: comment.doubtId, commentCount: { $gt: 0 } }, { $inc: { commentCount: -1 } });
+        }
       }
-    }
+    });
   }
 
   let status = "ignored";
@@ -556,8 +598,9 @@ async function handleReportCallback(query) {
     const suffix = `\n\n✅ <b>${escHtml(res.label)}</b> by ${escHtml(actorName)}`;
     if (chatId && msgId) {
       if (query.message.caption != null) {
+        const baseCaption = escHtml(String(query.message.caption || "").slice(0, 860));
         await _bot
-          .editMessageCaption(`${query.message.caption}${suffix}`, {
+          .editMessageCaption(`${baseCaption}${suffix}`, {
             chat_id: chatId,
             message_id: msgId,
             parse_mode: "HTML",
@@ -565,8 +608,9 @@ async function handleReportCallback(query) {
           })
           .catch(() => {});
       } else {
+        const baseText = escHtml(String(query.message.text || "").slice(0, 3600));
         await _bot
-          .editMessageText(`${query.message.text || ""}${suffix}`, {
+          .editMessageText(`${baseText}${suffix}`, {
             chat_id: chatId,
             message_id: msgId,
             parse_mode: "HTML",
@@ -585,13 +629,15 @@ async function handleReportCallback(query) {
 async function notifyAdminsOfReport(report, targetImage) {
   if (!_bot || !_hooks.ownerId) return;
   const rid = String(report._id);
+  const rawDetail = String(report.detail || "").slice(0, 150);
+  const rawPreview = String(report.targetPreview || "[image only]").slice(0, 320);
   const text =
     `🚩 <b>Doubt Community Report</b>\n` +
     `• Type: <b>${escHtml(report.targetType)}</b>\n` +
-    `• Reason: <b>${escHtml(report.reason)}</b>${report.detail ? ` — ${escHtml(report.detail)}` : ""}\n` +
-    `• Author: ${escHtml(report.targetAuthorName)} (<code>${escHtml(report.targetAuthorId)}</code>)\n` +
-    `• Reporter: ${escHtml(report.reporterName)} (<code>${escHtml(report.reporterId)}</code>)\n` +
-    `• Content: ${escHtml(report.targetPreview || "[image only]")}`;
+    `• Reason: <b>${escHtml(report.reason)}</b>${rawDetail ? ` — ${escHtml(rawDetail)}` : ""}\n` +
+    `• Author: ${escHtml(String(report.targetAuthorName || "").slice(0, 40))} (<code>${escHtml(report.targetAuthorId)}</code>)\n` +
+    `• Reporter: ${escHtml(String(report.reporterName || "").slice(0, 40))} (<code>${escHtml(report.reporterId)}</code>)\n` +
+    `• Content: ${escHtml(rawPreview)}`;
 
   const keyboard = {
     inline_keyboard: [
@@ -610,7 +656,7 @@ async function notifyAdminsOfReport(report, targetImage) {
   try {
     if (targetImage && targetImage.fileId) {
       await _bot.sendPhoto(_hooks.ownerId, targetImage.fileId, {
-        caption: text.slice(0, 1020),
+        caption: text,
         parse_mode: "HTML",
         reply_markup: keyboard,
       });
@@ -636,16 +682,23 @@ router.get("/media/:fileId", wrap(async (req, res) => {
   if (!verifyMediaQuery(fileId, req.query.exp, req.query.sig)) return bad(res, "Media link expired or invalid", 403);
   if (!_bot || typeof _bot.getFileLink !== "function") return bad(res, "Media service unavailable", 503);
 
+  const [deletedDoubt, deletedComment] = await Promise.all([
+    StudyDoubt.exists({ "image.fileId": fileId, deleted: true }),
+    StudyDoubtComment.exists({ "image.fileId": fileId, deleted: true }),
+  ]);
+  if (deletedDoubt || deletedComment) return bad(res, "Media unavailable", 404);
+
   const tgUrl = await _bot.getFileLink(fileId);
-  const upstream = await fetch(tgUrl);
+  const upstream = await fetch(tgUrl, { signal: AbortSignal.timeout(10000) });
   if (!upstream.ok) return bad(res, "Media unavailable", 404);
   const arrBuf = await upstream.arrayBuffer();
+  if (arrBuf.byteLength > 5 * 1024 * 1024) return bad(res, "Media too large", 502);
 
   res.set({
     "Content-Type": "image/jpeg",
     "Content-Disposition": "inline",
     "X-Content-Type-Options": "nosniff",
-    "Cache-Control": "private, max-age=3600",
+    "Cache-Control": "private, max-age=300",
   });
   res.send(Buffer.from(arrBuf));
 }));
@@ -1059,7 +1112,7 @@ router.get("/:id", auth, wrap(async (req, res) => {
 // Deliver doubt or answer photo to the requesting user's Telegram DM with caption
 router.post("/:id/send-dm", auth, dmRateLimiter, wrap(async (req, res) => {
   if (!isId(req.params.id)) return bad(res, "Invalid doubt id");
-  if (_hooks.isBanned(req.uid)) return bad(res, "Account banned", 403);
+  if (!(await ensureNotSuspended(req, res))) return;
   if (!_bot || typeof _bot.sendPhoto !== "function") return bad(res, "Bot delivery is unavailable", 503);
 
   const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false }).lean();
@@ -1068,19 +1121,23 @@ router.post("/:id/send-dm", auth, dmRateLimiter, wrap(async (req, res) => {
   const commentId = req.body && req.body.commentId ? String(req.body.commentId) : "";
   let fileId = "";
   let caption = "";
+  const rawTitle = String(doubt.title || "").slice(0, 140);
+  const rawSubj = String(doubt.subject || "General").slice(0, 40);
 
   if (commentId) {
     if (!isId(commentId)) return bad(res, "Invalid comment id");
     const comment = await StudyDoubtComment.findOne({ _id: commentId, doubtId: doubt._id, deleted: false }).lean();
     if (!comment || !comment.image || !comment.image.fileId) return bad(res, "No image found on this answer", 404);
     fileId = comment.image.fileId;
-    const bodySnippet = comment.text ? `\n\n${escHtml(comment.text.slice(0, 600))}` : "";
-    caption = `💡 <b>Answer to:</b> ${escHtml(doubt.title)}\nBy ${escHtml(comment.authorName || "Student")} · ${escHtml(doubt.subject || "General")}${bodySnippet}`.slice(0, 1020);
+    const rawBody = String(comment.text || "").slice(0, 320);
+    const bodySnippet = rawBody ? `\n\n${escHtml(rawBody)}` : "";
+    caption = `💡 <b>Answer to:</b> ${escHtml(rawTitle)}\nBy ${escHtml(String(comment.authorName || "Student").slice(0, 40))} · ${escHtml(rawSubj)}${bodySnippet}`;
   } else {
     if (!doubt.image || !doubt.image.fileId) return bad(res, "No image found on this post", 404);
     fileId = doubt.image.fileId;
-    const bodySnippet = doubt.body ? `\n\n${escHtml(doubt.body.slice(0, 600))}` : "";
-    caption = `📚 <b>${escHtml(doubt.title)}</b>\nSubject: ${escHtml(doubt.subject || "General")} · By ${escHtml(doubt.authorName || "Student")}${bodySnippet}`.slice(0, 1020);
+    const rawBody = String(doubt.body || "").slice(0, 320);
+    const bodySnippet = rawBody ? `\n\n${escHtml(rawBody)}` : "";
+    caption = `📚 <b>${escHtml(rawTitle)}</b>\nSubject: ${escHtml(rawSubj)} · By ${escHtml(String(doubt.authorName || "Student").slice(0, 40))}${bodySnippet}`;
   }
 
   try {
@@ -1098,7 +1155,7 @@ router.post("/:id/send-dm", auth, dmRateLimiter, wrap(async (req, res) => {
 // Like / Unlike toggle
 router.post("/:id/like", auth, wrap(async (req, res) => {
   if (!isId(req.params.id)) return bad(res, "Invalid doubt id");
-  if (_hooks.isBanned(req.uid)) return bad(res, "Account banned", 403);
+  if (!(await ensureNotSuspended(req, res))) return;
 
   const existing = await StudyDoubt.findOne({ _id: req.params.id, deleted: false }).select("likes").lean();
   if (!existing) return bad(res, "Doubt not found", 404);
@@ -1129,127 +1186,148 @@ router.post("/:id/like", auth, wrap(async (req, res) => {
 // Vote on a poll (single choice; tapping same option again withdraws vote)
 router.post("/:id/vote", auth, wrap(async (req, res) => {
   if (!isId(req.params.id)) return bad(res, "Invalid post id");
-  if (_hooks.isBanned(req.uid)) return bad(res, "Account banned", 403);
+  if (!(await ensureNotSuspended(req, res))) return;
 
   const optionIndex = Number(req.body && req.body.optionIndex);
-  const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
-  if (!doubt) return bad(res, "Post not found", 404);
-  if ((doubt.postType || "doubt") !== "poll") return bad(res, "This post is not a poll");
-  if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= doubt.pollOptions.length) {
-    return bad(res, "Invalid poll option");
-  }
+  const result = await withEntityLock(`poll:${req.params.id}`, async () => {
+    const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
+    if (!doubt) return { error: ["Post not found", 404] };
+    if ((doubt.postType || "doubt") !== "poll") return { error: ["This post is not a poll", 400] };
+    if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= doubt.pollOptions.length) {
+      return { error: ["Invalid poll option", 400] };
+    }
 
-  const alreadyOnTarget = Array.isArray(doubt.pollOptions[optionIndex].votes) && doubt.pollOptions[optionIndex].votes.includes(req.uid);
-  // Remove user from all options atomically, then add to chosen option if switching/casting
-  await StudyDoubt.updateOne(
-    { _id: doubt._id },
-    { $pull: { "pollOptions.$[].votes": req.uid } }
-  );
-  if (!alreadyOnTarget) {
+    const alreadyOnTarget = Array.isArray(doubt.pollOptions[optionIndex].votes) && doubt.pollOptions[optionIndex].votes.includes(req.uid);
     await StudyDoubt.updateOne(
       { _id: doubt._id },
-      { $addToSet: { [`pollOptions.${optionIndex}.votes`]: req.uid } }
+      { $pull: { "pollOptions.$[].votes": req.uid } }
     );
-  }
-  const refreshed = await StudyDoubt.findById(doubt._id);
-  if (refreshed && Array.isArray(refreshed.pollOptions)) {
-    let dirty = false;
-    for (const opt of refreshed.pollOptions) {
-      const c = Array.isArray(opt.votes) ? opt.votes.length : 0;
-      if (opt.voteCount !== c) { opt.voteCount = c; dirty = true; }
+    if (!alreadyOnTarget) {
+      await StudyDoubt.updateOne(
+        { _id: doubt._id },
+        { $addToSet: { [`pollOptions.${optionIndex}.votes`]: req.uid } }
+      );
     }
-    if (dirty) await refreshed.save();
-  }
-  const view = doubtView((refreshed || doubt).toObject(), req.uid, isModUser(req.uid));
-  res.json({ pollOptions: view.pollOptions, totalVotes: view.totalVotes, myVote: view.myVote });
+    const refreshed = await StudyDoubt.findById(doubt._id);
+    if (refreshed && Array.isArray(refreshed.pollOptions)) {
+      let dirty = false;
+      for (const opt of refreshed.pollOptions) {
+        const c = Array.isArray(opt.votes) ? opt.votes.length : 0;
+        if (opt.voteCount !== c) { opt.voteCount = c; dirty = true; }
+      }
+      if (dirty) await refreshed.save();
+    }
+    const view = doubtView((refreshed || doubt).toObject(), req.uid, isModUser(req.uid));
+    return { pollOptions: view.pollOptions, totalVotes: view.totalVotes, myVote: view.myVote };
+  });
+  if (result.error) return bad(res, result.error[0], result.error[1]);
+  res.json(result);
 }));
 
 // Mark solved / reopen (author only, doubts only)
 router.post("/:id/solve", auth, wrap(async (req, res) => {
   if (!isId(req.params.id)) return bad(res, "Invalid doubt id");
-  const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
-  if (!doubt) return bad(res, "Doubt not found", 404);
-  if ((doubt.postType || "doubt") !== "doubt") return bad(res, "Only doubts can be marked solved");
-  if (String(doubt.authorId) !== req.uid) return bad(res, "Only the doubt author can mark this solved", 403);
+  if (!(await ensureNotSuspended(req, res))) return;
 
-  doubt.solved = !doubt.solved;
-  doubt.solvedAt = doubt.solved ? new Date() : null;
-  if (!doubt.solved) await revokeDoubtSolutionReward(doubt);
-  await doubt.save();
-  res.json({
-    solved: doubt.solved,
-    solvedAt: doubt.solvedAt,
-    acceptedCommentId: doubt.acceptedCommentId ? String(doubt.acceptedCommentId) : null,
+  const out = await withEntityLock(`doubt:${req.params.id}`, async () => {
+    const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
+    if (!doubt) return { error: ["Doubt not found", 404] };
+    if ((doubt.postType || "doubt") !== "doubt") return { error: ["Only doubts can be marked solved", 400] };
+    if (String(doubt.authorId) !== req.uid) return { error: ["Only the doubt author can mark this solved", 403] };
+
+    doubt.solved = !doubt.solved;
+    doubt.solvedAt = doubt.solved ? new Date() : null;
+    if (!doubt.solved) await revokeDoubtSolutionReward(doubt);
+    await doubt.save();
+    return {
+      solved: doubt.solved,
+      solvedAt: doubt.solvedAt,
+      acceptedCommentId: doubt.acceptedCommentId ? String(doubt.acceptedCommentId) : null,
+    };
   });
+  if (out.error) return bad(res, out.error[0], out.error[1]);
+  res.json(out);
 }));
 
 // Accept (or un-accept) an answer as the solution & award solver points (author only, doubts only)
 router.post("/:id/comments/:cid/accept", auth, wrap(async (req, res) => {
   if (!isId(req.params.id) || !isId(req.params.cid)) return bad(res, "Invalid id");
-  const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
-  if (!doubt) return bad(res, "Doubt not found", 404);
-  if ((doubt.postType || "doubt") !== "doubt") return bad(res, "Only doubts support accepted solutions");
-  if (String(doubt.authorId) !== req.uid) return bad(res, "Only the doubt author can accept a solution", 403);
+  if (!(await ensureNotSuspended(req, res))) return;
 
-  const comment = await StudyDoubtComment.findOne({ _id: req.params.cid, doubtId: doubt._id, deleted: false });
-  if (!comment) return bad(res, "Answer not found", 404);
-  if (String(comment.authorId) === req.uid) return bad(res, "You cannot accept your own answer for points");
+  const out = await withEntityLock(`doubt:${req.params.id}`, async () => {
+    const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
+    if (!doubt) return { error: ["Doubt not found", 404] };
+    if ((doubt.postType || "doubt") !== "doubt") return { error: ["Only doubts support accepted solutions", 400] };
+    if (String(doubt.authorId) !== req.uid) return { error: ["Only the doubt author can accept a solution", 403] };
 
-  const alreadyAccepted = String(doubt.acceptedCommentId || "") === String(comment._id);
-  if (alreadyAccepted) {
+    const comment = await StudyDoubtComment.findOne({ _id: req.params.cid, doubtId: doubt._id, deleted: false });
+    if (!comment) return { error: ["Answer not found", 404] };
+    if (String(comment.authorId) === req.uid) return { error: ["You cannot accept your own answer for points", 400] };
+
+    const alreadyAccepted = String(doubt.acceptedCommentId || "") === String(comment._id);
+    if (alreadyAccepted) {
+      await revokeDoubtSolutionReward(doubt);
+      doubt.solved = false;
+      doubt.solvedAt = null;
+      await doubt.save();
+      return { solved: false, acceptedCommentId: null, pointsAwarded: 0 };
+    }
+
+    // Revoke previous solver's reward if switching accepted answer on the same doubt
     await revokeDoubtSolutionReward(doubt);
-    doubt.solved = false;
-    doubt.solvedAt = null;
+
+    comment.isSolution = true;
+    await comment.save();
+
+    doubt.acceptedCommentId = comment._id;
+    doubt.rewardedUserId = String(comment.authorId);
+    doubt.solved = true;
+    doubt.solvedAt = new Date();
     await doubt.save();
-    return res.json({ solved: false, acceptedCommentId: null, pointsAwarded: 0 });
-  }
 
-  // Revoke previous solver's reward if switching accepted answer on the same doubt
-  await revokeDoubtSolutionReward(doubt);
-
-  comment.isSolution = true;
-  await comment.save();
-
-  doubt.acceptedCommentId = comment._id;
-  doubt.rewardedUserId = String(comment.authorId);
-  doubt.solved = true;
-  doubt.solvedAt = new Date();
-  await doubt.save();
-
-  await adjustSolverPoints(comment.authorId, SOLVE_POINTS, 1);
-  res.json({
-    solved: true,
-    acceptedCommentId: String(comment._id),
-    pointsAwarded: SOLVE_POINTS,
-    solverName: comment.authorName || "Student",
+    await adjustSolverPoints(comment.authorId, SOLVE_POINTS, 1);
+    return {
+      solved: true,
+      acceptedCommentId: String(comment._id),
+      pointsAwarded: SOLVE_POINTS,
+      solverName: comment.authorName || "Student",
+    };
   });
+  if (out.error) return bad(res, out.error[0], out.error[1]);
+  res.json(out);
 }));
 
 // Delete doubt (author or moderator)
 router.delete("/:id", auth, wrap(async (req, res) => {
   if (!isId(req.params.id)) return bad(res, "Invalid doubt id");
-  const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
-  if (!doubt) return bad(res, "Doubt not found", 404);
+  if (!(await ensureNotSuspended(req, res))) return;
 
-  const mod = isModUser(req.uid);
-  if (String(doubt.authorId) !== req.uid && !mod) return bad(res, "Not allowed", 403);
+  const out = await withEntityLock(`doubt:${req.params.id}`, async () => {
+    const doubt = await StudyDoubt.findOne({ _id: req.params.id, deleted: false });
+    if (!doubt) return { error: ["Doubt not found", 404] };
 
-  await revokeDoubtSolutionReward(doubt);
-  doubt.deleted = true;
-  doubt.deletedBy = req.uid;
-  await doubt.save();
-  deleteChannelPhoto(doubt.image).catch(() => {});
+    const mod = isModUser(req.uid);
+    if (String(doubt.authorId) !== req.uid && !mod) return { error: ["Not allowed", 403] };
 
-  const comments = await StudyDoubtComment.find({ doubtId: doubt._id, deleted: false }).lean();
-  if (comments.length) {
-    await StudyDoubtComment.updateMany({ doubtId: doubt._id, deleted: false }, { $set: { deleted: true, deletedBy: req.uid } });
-    for (const c of comments) deleteChannelPhoto(c.image).catch(() => {});
-  }
-  await StudyDoubtReport.updateMany(
-    { doubtId: doubt._id, status: "open" },
-    { $set: { status: "deleted", resolvedBy: req.uid, resolvedAction: "deleted by author/mod", resolvedAt: new Date() } }
-  );
-  res.json({ ok: true });
+    await revokeDoubtSolutionReward(doubt);
+    doubt.deleted = true;
+    doubt.deletedBy = req.uid;
+    await doubt.save();
+    deleteChannelPhoto(doubt.image).catch(() => {});
+
+    const comments = await StudyDoubtComment.find({ doubtId: doubt._id, deleted: false }).lean();
+    if (comments.length) {
+      await StudyDoubtComment.updateMany({ doubtId: doubt._id, deleted: false }, { $set: { deleted: true, deletedBy: req.uid } });
+      for (const c of comments) deleteChannelPhoto(c.image).catch(() => {});
+    }
+    await StudyDoubtReport.updateMany(
+      { doubtId: doubt._id, status: "open" },
+      { $set: { status: "deleted", resolvedBy: req.uid, resolvedAction: "deleted by author/mod", resolvedAt: new Date() } }
+    );
+    return { ok: true };
+  });
+  if (out.error) return bad(res, out.error[0], out.error[1]);
+  res.json(out);
 }));
 
 // Add comment (written text and/or sanitized image)
@@ -1313,33 +1391,39 @@ router.post("/:id/comments", auth, wrap(async (req, res) => {
 // Delete comment (author or moderator)
 router.delete("/:id/comments/:cid", auth, wrap(async (req, res) => {
   if (!isId(req.params.id) || !isId(req.params.cid)) return bad(res, "Invalid id");
-  const comment = await StudyDoubtComment.findOne({ _id: req.params.cid, doubtId: req.params.id, deleted: false });
-  if (!comment) return bad(res, "Comment not found", 404);
+  if (!(await ensureNotSuspended(req, res))) return;
 
-  const mod = isModUser(req.uid);
-  if (String(comment.authorId) !== req.uid && !mod) return bad(res, "Not allowed", 403);
+  const out = await withEntityLock(`doubt:${req.params.id}`, async () => {
+    const comment = await StudyDoubtComment.findOne({ _id: req.params.cid, doubtId: req.params.id, deleted: false });
+    if (!comment) return { error: ["Comment not found", 404] };
 
-  if (comment.isSolution) {
-    const parentDoubt = await StudyDoubt.findById(comment.doubtId);
-    if (parentDoubt && String(parentDoubt.acceptedCommentId || "") === String(comment._id)) {
-      await revokeDoubtSolutionReward(parentDoubt);
-      parentDoubt.solved = false;
-      parentDoubt.solvedAt = null;
-      await parentDoubt.save();
+    const mod = isModUser(req.uid);
+    if (String(comment.authorId) !== req.uid && !mod) return { error: ["Not allowed", 403] };
+
+    if (comment.isSolution) {
+      const parentDoubt = await StudyDoubt.findById(comment.doubtId);
+      if (parentDoubt && String(parentDoubt.acceptedCommentId || "") === String(comment._id)) {
+        await revokeDoubtSolutionReward(parentDoubt);
+        parentDoubt.solved = false;
+        parentDoubt.solvedAt = null;
+        await parentDoubt.save();
+      }
+      comment.isSolution = false;
     }
-    comment.isSolution = false;
-  }
-  comment.deleted = true;
-  comment.deletedBy = req.uid;
-  await comment.save();
-  deleteChannelPhoto(comment.image).catch(() => {});
+    comment.deleted = true;
+    comment.deletedBy = req.uid;
+    await comment.save();
+    deleteChannelPhoto(comment.image).catch(() => {});
 
-  await StudyDoubt.updateOne({ _id: comment.doubtId, commentCount: { $gt: 0 } }, { $inc: { commentCount: -1 } });
-  await StudyDoubtReport.updateMany(
-    { doubtId: comment.doubtId, commentId: String(comment._id), status: "open" },
-    { $set: { status: "deleted", resolvedBy: req.uid, resolvedAction: "deleted by author/mod", resolvedAt: new Date() } }
-  );
-  res.json({ ok: true });
+    await StudyDoubt.updateOne({ _id: comment.doubtId, commentCount: { $gt: 0 } }, { $inc: { commentCount: -1 } });
+    await StudyDoubtReport.updateMany(
+      { doubtId: comment.doubtId, commentId: String(comment._id), status: "open" },
+      { $set: { status: "deleted", resolvedBy: req.uid, resolvedAction: "deleted by author/mod", resolvedAt: new Date() } }
+    );
+    return { ok: true };
+  });
+  if (out.error) return bad(res, out.error[0], out.error[1]);
+  res.json(out);
 }));
 
 module.exports = router;

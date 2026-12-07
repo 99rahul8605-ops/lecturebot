@@ -473,7 +473,7 @@ body:not(.light-mode) .countdown-box{background:#1A1812;border-top:1px solid #2B
   <div class="vs-bar"><div class="vs-fill" id="vsFill"></div></div>
   <div style="margin-top:32px;text-align:center">
     <div style="font-size:11px;color:var(--text3);margin-bottom:10px">Having trouble? Contact us</div>
-    <button onclick="var _cl=window._contactLink||('https://t.me/'+(window._botUsername||''));if(tg&&/^https?:\/\/t\.me\//i.test(_cl)&&typeof tg.openTelegramLink==='function'){tg.openTelegramLink(_cl);}else if(tg){tg.openLink(_cl,{try_instant_view:false});}else{window.open(_cl,'_blank');}" style="display:inline-flex;align-items:center;gap:7px;background:var(--surface2);border:1px solid var(--border);color:var(--text2);padding:9px 18px;border-radius:20px;font-size:13px;font-weight:600;cursor:pointer;">
+    <button onclick="var _cl=window._contactLink||('https://t.me/'+(window._botUsername||''));if(tg&&/^https?:\/\/t\.me\//i.test(_cl)&&typeof tg.openTelegramLink==='function'){tg.openTelegramLink(_cl);}else if(tg&&/^https?:\/\//i.test(_cl)){tg.openLink(_cl,{try_instant_view:false});}else if(/^https?:\/\//i.test(_cl)){window.open(_cl,'_blank','noopener,noreferrer');}" style="display:inline-flex;align-items:center;gap:7px;background:var(--surface2);border:1px solid var(--border);color:var(--text2);padding:9px 18px;border-radius:20px;font-size:13px;font-weight:600;cursor:pointer;">
       📩 Contact Support
     </button>
   </div>
@@ -500,7 +500,7 @@ body:not(.light-mode) .countdown-box{background:#1A1812;border-top:1px solid #2B
   <div class="ban-sub">You have been banned from using this bot and can no longer access lectures or content.</div>
   <div style="margin-top:8px;text-align:center">
     <div style="font-size:11px;color:var(--text3);margin-bottom:10px">Think this is a mistake? Contact us</div>
-    <button onclick="var _cl=window._contactLink||('https://t.me/'+(window._botUsername||''));if(tg&&/^https?:\/\/t\.me\//i.test(_cl)&&typeof tg.openTelegramLink==='function'){tg.openTelegramLink(_cl);}else if(tg){tg.openLink(_cl,{try_instant_view:false});}else{window.open(_cl,'_blank');}" style="display:inline-flex;align-items:center;gap:7px;background:var(--surface2);border:1px solid var(--border);color:var(--text2);padding:9px 18px;border-radius:20px;font-size:13px;font-weight:600;cursor:pointer;">
+    <button onclick="var _cl=window._contactLink||('https://t.me/'+(window._botUsername||''));if(tg&&/^https?:\/\/t\.me\//i.test(_cl)&&typeof tg.openTelegramLink==='function'){tg.openTelegramLink(_cl);}else if(tg&&/^https?:\/\//i.test(_cl)){tg.openLink(_cl,{try_instant_view:false});}else if(/^https?:\/\//i.test(_cl)){window.open(_cl,'_blank','noopener,noreferrer');}" style="display:inline-flex;align-items:center;gap:7px;background:var(--surface2);border:1px solid var(--border);color:var(--text2);padding:9px 18px;border-radius:20px;font-size:13px;font-weight:600;cursor:pointer;">
       📩 Contact Support
     </button>
   </div>
@@ -1136,6 +1136,39 @@ body:not(.light-mode) .countdown-box{background:#1A1812;border-top:1px solid #2B
 
 <script>
 var tg = window.Telegram && window.Telegram.WebApp;
+function _escHtml(str) {
+  return String(str == null ? '' : str).replace(/[&<>"']/g, function(c) {
+    return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c];
+  });
+}
+function _safePic(v) {
+  var s = String(v == null ? '' : v).trim();
+  if (!s) return '';
+  if (/^https:\/\//i.test(s) || /^data:image\/(?:jpeg|jpg|png|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(s)) return _escHtml(s);
+  return '';
+}
+function _safeUrl(u) {
+  var s = String(u == null ? '' : u).trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+function _safeOpenTab(u) {
+  var safe = _safeUrl(u);
+  if (!safe) { if (typeof toast === 'function') toast('Invalid or unsafe link!', 'error'); return; }
+  window.open(safe, '_blank', 'noopener,noreferrer');
+}
+function _verifiedUidKey() {
+  var u = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
+  return u && u.id ? String(u.id) : 'anon';
+}
+function _batchesCacheKey() { return 'edubot_batches_' + _verifiedUidKey(); }
+function _accessCacheKey() { return 'edubot_access_expires_' + _verifiedUidKey(); }
+function _purgeUserCaches() {
+  try {
+    Object.keys(localStorage).forEach(function(k) {
+      if (k.indexOf('edubot_batches') === 0 || k.indexOf('edubot_access_expires') === 0) localStorage.removeItem(k);
+    });
+  } catch(e) {}
+}
 if (tg) {
   tg.ready();
   tg.expand();
@@ -1287,11 +1320,12 @@ function openBatch(bid) {
   if (!b) return;
   document.getElementById('subjPageTitle').textContent = b.name;
   document.getElementById('subjPageSub').textContent = b.subjects.length + ' subjects';
+  var bPic = _safePic(b.pic);
   document.getElementById('batchHero').innerHTML = `
-    <div class="hero-img">${b.pic ? `<img src="${b.pic}">` : '🎓'}</div>
+    <div class="hero-img">${bPic ? `<img src="${bPic}">` : '🎓'}</div>
     <div class="hero-body">
-      <div class="hero-name">${b.name}</div>
-      ${b.description ? `<div class="hero-desc">${b.description}</div>` : ''}
+      <div class="hero-name">${_escHtml(b.name)}</div>
+      ${b.description ? `<div class="hero-desc">${_escHtml(b.description)}</div>` : ''}
       <div class="hero-meta">
         <span class="hero-stat"><i class="ti ti-books"></i>${b.subjects.length} subjects</span>
         <span class="hero-stat"><i class="ti ti-layers"></i>${b.subjects.reduce((a,s)=>a+s.chapters.length,0)} chapters</span>
@@ -1300,10 +1334,10 @@ function openBatch(bid) {
   var list = document.getElementById('subjectList');
   list.innerHTML = !b.subjects.length ? '<div class="empty"><i class="ti ti-books"></i>No subjects yet</div>' :
     b.subjects.map((s, si) => `
-      <div class="row" onclick="openSubject('${bid}','${s._id}')">
-        <div class="row-icon" style="background:${_PASTEL[si % _PASTEL.length]}">${s.icon}</div>
+      <div class="row" onclick="openSubject('${_escHtml(bid)}','${_escHtml(s._id)}')">
+        <div class="row-icon" style="background:${_PASTEL[si % _PASTEL.length]}">${_escHtml(s.icon)}</div>
         <div class="row-info">
-          <div class="row-name">${s.name}</div>
+          <div class="row-name">${_escHtml(s.name)}</div>
           <div class="row-sub">${s.chapters.length} chapters</div>
         </div>
         <i class="ti ti-chevron-right row-arrow"></i>
@@ -1352,10 +1386,10 @@ function openSubject(bid, sid) {
   var list = document.getElementById('chapterList');
   list.innerHTML = !s.chapters.length ? '<div class="empty"><i class="ti ti-layers"></i>No chapters yet</div>' :
     s.chapters.map((c,i) => `
-      <div class="chap-row" onclick="openChapter('${bid}','${sid}','${c._id}')">
+      <div class="chap-row" onclick="openChapter('${_escHtml(bid)}','${_escHtml(sid)}','${_escHtml(c._id)}')">
         <div class="chap-num" style="background:${_PASTEL[i % _PASTEL.length]}">${String(i + 1).padStart(2, '0')}</div>
         <div class="chap-info">
-          <div class="chap-name">${c.name}</div>
+          <div class="chap-name">${_escHtml(c.name)}</div>
           <div class="chap-sub">${c.units.length ? c.units.length+' units' : c.lectures.length+' lectures'}${_chapDoneText(c)}</div>
           ${_chapBarHtml(c)}
         </div>
@@ -1382,10 +1416,10 @@ function openChapter(bid, sid, cid) {
     document.getElementById('unitPageSub').textContent = c.units.length + ' units · ' + totalLec + ' lectures';
     document.getElementById('unitSecLabel').textContent = 'UNITS';
     html += c.units.map((u,i) => `
-      <div class="unit-row" onclick="openUnit('${bid}','${sid}','${cid}','${u._id}')">
+      <div class="unit-row" onclick="openUnit('${_escHtml(bid)}','${_escHtml(sid)}','${_escHtml(cid)}','${_escHtml(u._id)}')">
         <div class="unit-icon"><i class="ti ti-folder" style="color:#fff;font-size:16px"></i></div>
         <div class="row-info">
-          <div class="row-name">${u.name}</div>
+          <div class="row-name">${_escHtml(u.name)}</div>
           <div class="row-sub">${u.lectures.length} lectures</div>
         </div>
         <i class="ti ti-chevron-right row-arrow"></i>
@@ -1424,28 +1458,21 @@ function openUnit(bid, sid, cid, uid) {
 }
 
 function openLink(url, type) {
-  if (!url || url.trim() === '') {
-    toast('Link not available!', 'error');
+  var safeUrl = _safeUrl(url);
+  if (!safeUrl) {
+    toast('Unsafe or invalid link!', 'error');
     return;
   }
-  // Open link first — THEN close popup after a small delay
-  // This prevents the popup close animation from conflicting with app-switch
   if (tg) {
-    // t.me links (our bot deep links, share links, etc.) must go through
-    // openTelegramLink — this is the method Telegram uses to navigate WITHIN
-    // its own client on every platform. tg.openLink() is meant for ordinary
-    // external URLs; on Telegram Desktop it always hands those off to the
-    // system browser, which is why lecture/notes links were popping out into
-    // Chrome instead of staying inside Telegram like they do on mobile.
-    var isTelegramLink = /^https?:\/\/t\.me\//i.test(url);
+    var isTelegramLink = /^https?:\/\/t\.me\//i.test(safeUrl);
     if (isTelegramLink && typeof tg.openTelegramLink === 'function') {
-      tg.openTelegramLink(url);
+      tg.openTelegramLink(safeUrl);
     } else {
-      tg.openLink(url, { try_instant_view: false });
+      tg.openLink(safeUrl, { try_instant_view: false });
     }
   } else {
     var a = document.createElement('a');
-    a.href = url;
+    a.href = safeUrl;
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
@@ -1465,9 +1492,10 @@ function showSendingPopup(type) {
 
 // ── Load ──────────────────────────────────────────────────────────────────────
 async function load() {
-  // Load from cache instantly — prevents blink
+  // Purge legacy unscoped keys and load from verified-user cache
   try {
-    var cached = localStorage.getItem('edubot_batches');
+    localStorage.removeItem('edubot_batches');
+    var cached = localStorage.getItem(_batchesCacheKey());
     if (cached) {
       batches = JSON.parse(cached);
       renderBatches(batches);
@@ -1482,8 +1510,12 @@ async function load() {
       batches = fresh;
       renderBatches(batches);
     }
-    localStorage.setItem('edubot_batches', JSON.stringify(fresh));
+    localStorage.setItem(_batchesCacheKey(), JSON.stringify(fresh));
   } catch(e) {
+    if (e && /401|403|banned|unauthorized/i.test(String(e.message))) {
+      _purgeUserCaches();
+      batches = [];
+    }
     if (!batches.length) {
       var fg = document.getElementById('freeBatchGrid');
       if (fg) fg.innerHTML = '<div class="empty" style="grid-column:1/-1"><i class="ti ti-wifi-off"></i>Load failed</div>';
@@ -1503,7 +1535,7 @@ async function _refreshBatchesQuiet() {
     var fresh = await apiFetch('/api/batches');
     if (JSON.stringify(fresh) === JSON.stringify(batches)) return; // no change
     batches = fresh;
-    localStorage.setItem('edubot_batches', JSON.stringify(fresh));
+    localStorage.setItem(_batchesCacheKey(), JSON.stringify(fresh));
     renderBatches(batches);
     // Re-render current open page if user is inside a batch
     var page = document.querySelector('.page.active')?.id;
@@ -1561,7 +1593,7 @@ function _batchCard(b, isPremiumLocked) {
   var cardStyle = (canManageContent() && b.isPublic !== true) ? 'opacity:0.6;border-style:dashed;' : '';
   if (b.isPremium) cardStyle += 'border-color:rgba(245,158,11,0.35);';
   var buyBtn = isPremiumLocked
-    ? '<button class="batch-buy-btn" data-bid="' + b._id + '" onclick="event.stopPropagation();buyBatch(this.dataset.bid)"><i class="ti ti-shopping-cart" style="font-size:12px"></i> Buy' + (b.price ? ' ₹' + b.price : '') + '</button>'
+    ? '<button class="batch-buy-btn" data-bid="' + _escHtml(b._id) + '" onclick="event.stopPropagation();buyBatch(this.dataset.bid)"><i class="ti ti-shopping-cart" style="font-size:12px"></i> Buy' + (b.price ? ' ₹' + _escHtml(b.price) : '') + '</button>'
     : '';
   var redeemBtn = (isPremiumLocked && b.isPremium && b.rewardEligible !== false)
     ? '<button class="batch-redeem-btn" onclick="event.stopPropagation();switchNavTab(\'refer\')"><i class="ti ti-gift" style="font-size:12px"></i> Free Redeem</button>'
@@ -1570,14 +1602,12 @@ function _batchCard(b, isPremiumLocked) {
   var viewBtn = (!isPremiumLocked && b.isPremium)
     ? '' // purchased user — full access, no need for demo
     : (demoLectures.length
-        ? '<button class="batch-view-btn" data-bid="' + b._id + '" onclick="event.stopPropagation();openDemoModal(this.dataset.bid)"><i class="ti ti-player-play" style="font-size:12px"></i> View Demo</button>'
+        ? '<button class="batch-view-btn" data-bid="' + _escHtml(b._id) + '" onclick="event.stopPropagation();openDemoModal(this.dataset.bid)"><i class="ti ti-player-play" style="font-size:12px"></i> View Demo</button>'
         : '');
   var actionBtns = (buyBtn || viewBtn || redeemBtn)
     ? '<div style="display:flex;gap:6px;flex-wrap:wrap">' + viewBtn + buyBtn + redeemBtn + '</div>'
     : '';
 
-  // Reward-granted (temporary) access gets its own badge, distinct from permanent
-  // ownership, so the user knows this specific batch will re-lock once the timer runs out.
   var rewardMetaHtml = '';
   if (!isPremiumLocked && b.isPremium && !canBypassRestrictions()) {
     var isPermanentOwner = b.premiumUsers && b.premiumUsers.includes(String(getUserId()));
@@ -1588,16 +1618,17 @@ function _batchCard(b, isPremiumLocked) {
   }
 
   var isFav = isFavoriteBatch(b._id);
-  return `<div class="batch-card${b.isPremium ? ' batch-card-premium' : ''}" onclick="openBatch('${b._id}')" style="${cardStyle}">
+  var cardPic = _safePic(b.pic);
+  return `<div class="batch-card${b.isPremium ? ' batch-card-premium' : ''}" onclick="openBatch('${_escHtml(b._id)}')" style="${cardStyle}">
     <div class="batch-img" style="position:relative;overflow:hidden">
-      ${b.pic ? `<img src="${b.pic}">` : '🎓'}
-      <button class="batch-fav-btn${isFav ? ' favorited' : ''}" onclick="event.stopPropagation();toggleFavoriteBatch('${b._id}')"><i class="ti ${isFav ? 'ti-heart-filled' : 'ti-heart'}"></i></button>
+      ${cardPic ? `<img src="${cardPic}">` : '🎓'}
+      <button class="batch-fav-btn${isFav ? ' favorited' : ''}" onclick="event.stopPropagation();toggleFavoriteBatch('${_escHtml(b._id)}')"><i class="ti ${isFav ? 'ti-heart-filled' : 'ti-heart'}"></i></button>
       ${adminDraftBadge}${premiumBadge}${lockOverlay}
     </div>
     <div class="batch-body">
-      <div class="batch-name">${b.name}</div>
-      ${b.description ? `<div class="batch-desc">${b.description}</div>` : ''}
-      <div class="batch-meta">${b.subjects.length} subjects${isPremiumLocked ? ' · <span style="color:#f59e0b">🔒 Locked</span>' : ''}${b.price ? ' · <span style="color:#22c55e;font-weight:700">₹' + b.price + '</span>' : ''}${rewardMetaHtml}</div>
+      <div class="batch-name">${_escHtml(b.name)}</div>
+      ${b.description ? `<div class="batch-desc">${_escHtml(b.description)}</div>` : ''}
+      <div class="batch-meta">${b.subjects.length} subjects${isPremiumLocked ? ' · <span style="color:#f59e0b">🔒 Locked</span>' : ''}${b.price ? ' · <span style="color:#22c55e;font-weight:700">₹' + _escHtml(b.price) + '</span>' : ''}${rewardMetaHtml}</div>
       ${actionBtns}
     </div>
   </div>`;
@@ -1770,8 +1801,8 @@ function renderRewardsCard() {
       '<div class="reward-active-banner">' +
         '<span class="reward-active-icon">🎓</span>' +
         '<div class="reward-active-info">' +
-          '<div class="reward-active-title">' + br.batchName + '</div>' +
-          '<div class="reward-active-time" data-expires="' + new Date(br.expiresAt).getTime() + '" data-batch-timer="' + br.batchId + '">' + fmtRewardDuration(brMsLeft) + '</div>' +
+          '<div class="reward-active-title">' + _escHtml(br.batchName) + '</div>' +
+          '<div class="reward-active-time" data-expires="' + new Date(br.expiresAt).getTime() + '" data-batch-timer="' + _escHtml(br.batchId) + '">' + fmtRewardDuration(brMsLeft) + '</div>' +
         '</div>' +
       '</div>';
   });
@@ -1956,17 +1987,18 @@ function renderRewardModalBody() {
     var selected = _rewardSelectedBatchId === b._id;
     var bCost = costFor(b);
     var canAffordThis = s.points >= bCost;
-    var thumb = b.pic ? ('<img src="' + b.pic + '">') : '<div class="reward-pick-emoji">🎓</div>';
-    var sub = b.subjectCount + ' subject' + (b.subjectCount === 1 ? '' : 's') + (b.price ? ' · ₹' + b.price : '') +
+    var rPic = _safePic(b.pic);
+    var thumb = rPic ? ('<img src="' + rPic + '">') : '<div class="reward-pick-emoji">🎓</div>';
+    var sub = b.subjectCount + ' subject' + (b.subjectCount === 1 ? '' : 's') + (b.price ? ' · ₹' + _escHtml(b.price) : '') +
       ' · <span style="color:' + (canAffordThis ? 'var(--accent2)' : 'var(--red)') + '">⭐ ' + bCost + '</span>';
     if (b.activeRewardExpiresAt) {
       var pickMsLeft = new Date(b.activeRewardExpiresAt) - new Date();
       sub += ' · <span style="color:var(--green)">' + fmtRewardDuration(pickMsLeft) + ' active — will extend</span>';
     }
-    return '<div class="reward-pick-row' + (selected ? ' selected' : '') + '" style="' + (canAffordThis ? '' : 'opacity:0.55') + '" onclick="' + (canAffordThis ? ('selectRewardBatch(\'' + b._id + '\')') : ('toast(\'Not enough points for this batch!\',\'error\')')) + '">' +
+    return '<div class="reward-pick-row' + (selected ? ' selected' : '') + '" style="' + (canAffordThis ? '' : 'opacity:0.55') + '" onclick="' + (canAffordThis ? ('selectRewardBatch(\'' + _escHtml(b._id) + '\')') : ('toast(\'Not enough points for this batch!\',\'error\')')) + '">' +
       thumb +
       '<div class="reward-pick-info">' +
-        '<div class="reward-pick-name">' + b.name + '</div>' +
+        '<div class="reward-pick-name">' + _escHtml(b.name) + '</div>' +
         '<div class="reward-pick-sub">' + sub + '</div>' +
       '</div>' +
       '<div class="reward-pick-check">' + (selected ? '<i class="ti ti-check"></i>' : '') + '</div>' +
@@ -1975,7 +2007,7 @@ function renderRewardModalBody() {
 
   var selectedBatch = _rewardEligibleBatches.find(function(b){ return b._id === _rewardSelectedBatchId; });
   var selectedCanAfford = selectedBatch ? (s.points >= costFor(selectedBatch)) : false;
-  var confirmLabel = selectedBatch ? ('Confirm Redeem for "' + selectedBatch.name + '"') : 'Select a batch above';
+  var confirmLabel = selectedBatch ? ('Confirm Redeem for "' + _escHtml(selectedBatch.name) + '"') : 'Select a batch above';
 
   body.innerHTML = header +
     '<div style="max-height:260px;overflow-y:auto;margin-bottom:12px">' + listHtml + '</div>' +
@@ -2019,7 +2051,7 @@ async function confirmRedeem() {
     try {
       var fresh = await apiFetch('/api/batches');
       batches = fresh;
-      localStorage.setItem('edubot_batches', JSON.stringify(fresh));
+      localStorage.setItem(_batchesCacheKey(), JSON.stringify(fresh));
       renderBatches(batches);
     } catch(e2) { /* non-fatal — reward already redeemed, batches will refresh on next visit */ }
   } catch(e) {
@@ -2062,10 +2094,10 @@ async function openRewardHistory() {
       return '<div class="reward-history-row">' +
         '<span class="reward-history-icon">' + (icons[h.rewardType] || '🎁') + '</span>' +
         '<div class="reward-history-info">' +
-          '<div class="reward-history-title">' + title + '</div>' +
-          '<div class="reward-history-sub">' + sub + '</div>' +
+          '<div class="reward-history-title">' + _escHtml(title) + '</div>' +
+          '<div class="reward-history-sub">' + _escHtml(sub) + '</div>' +
         '</div>' +
-        '<div class="reward-history-cost">-' + h.pointsCost + '⭐</div>' +
+        '<div class="reward-history-cost">-' + _escHtml(h.pointsCost) + '⭐</div>' +
       '</div>';
     }).join('');
   } catch(e) {
@@ -2690,7 +2722,7 @@ async function ownerRemoveAdmin(uid) {
   try { await apiFetch('/api/admins/'+uid,'DELETE'); toast('Admin removed','success'); adminLoadAdmins(); } catch(e) { toast('Remove failed: '+e.message,'error'); }
 }
 
-function batchOpts() { return batches.map(b=>`<option value="${b._id}">${b.name}</option>`).join('')||'<option>Add a batch first</option>'; }
+function batchOpts() { return batches.map(b=>`<option value="${_escHtml(b._id)}">${_escHtml(b.name)}</option>`).join('')||'<option>Add a batch first</option>'; }
 
 function subjectOpts(bid) {
   var b = batches.find(x=>x._id===bid);
@@ -2979,17 +3011,17 @@ function _renderManageLevel() {
         ? '<span style="font-size:9px;background:rgba(124,92,191,0.15);color:var(--accent2);border:1px solid rgba(124,92,191,0.3);border-radius:20px;padding:1px 6px;font-weight:700;margin-left:4px">⭐ ' +
           (b.redeemCost24h != null ? b.redeemCost24h : '—') + '/24h · ' + (b.redeemCost7d != null ? b.redeemCost7d : '—') + '/7d</span>'
         : '';
-      var manageUsersBtn = (b.isPremium && hasAdminPower('premium')) ? `<button class="edit-btn" title="Manage Premium Users" onclick="openPremiumUsers('${b._id}')" style="border-color:rgba(245,158,11,0.4);color:#f59e0b"><i class="ti ti-users"></i></button>` : '';
+      var manageUsersBtn = (b.isPremium && hasAdminPower('premium')) ? `<button class="edit-btn" title="Manage Premium Users" onclick="openPremiumUsers('${_escHtml(b._id)}')" style="border-color:rgba(245,158,11,0.4);color:#f59e0b"><i class="ti ti-users"></i></button>` : '';
       html += `<div class="manage-item">
         <span class="manage-item-icon">🎓</span>
-        <div class="manage-item-info" style="cursor:pointer" onclick="_mDrill('subjects','${b._id}')">
-          <div class="manage-item-name">${b.name}${premTag}${noRewardTag}${customCostTag}</div>
+        <div class="manage-item-info" style="cursor:pointer" onclick="_mDrill('subjects','${_escHtml(b._id)}')">
+          <div class="manage-item-name">${_escHtml(b.name)}${premTag}${noRewardTag}${customCostTag}</div>
           <div class="manage-item-sub">${b.subjects.length} subjects · ${pub ? '🟢 Public' : '🔒 Private'}</div>
         </div>
-        <button class="${pubClass}" onclick="togglePublish('${b._id}')">${pubLabel}</button>
+        <button class="${pubClass}" onclick="togglePublish('${_escHtml(b._id)}')">${pubLabel}</button>
         ${manageUsersBtn}
-        <button class="edit-btn" onclick="openEdit('batch','${b._id}')"><i class="ti ti-pencil"></i></button>
-        <button class="del-btn" onclick="delBatch('${b._id}')"><i class="ti ti-trash"></i></button>
+        <button class="edit-btn" onclick="openEdit('batch','${_escHtml(b._id)}')"><i class="ti ti-pencil"></i></button>
+        <button class="del-btn" onclick="delBatch('${_escHtml(b._id)}')"><i class="ti ti-trash"></i></button>
       </div>`;
     });
 
@@ -3001,16 +3033,16 @@ function _renderManageLevel() {
       var upDisabled = idx === 0 ? 'disabled style="opacity:0.3;cursor:default"' : '';
       var downDisabled = idx === b.subjects.length - 1 ? 'disabled style="opacity:0.3;cursor:default"' : '';
       html += `<div class="manage-item">
-        <span class="manage-item-icon">${s.icon}</span>
-        <div class="manage-item-info" style="cursor:pointer" onclick="_mDrill('chapters','${b._id}','${s._id}')">
-          <div class="manage-item-name">${s.name}</div>
+        <span class="manage-item-icon">${_escHtml(s.icon)}</span>
+        <div class="manage-item-info" style="cursor:pointer" onclick="_mDrill('chapters','${_escHtml(b._id)}','${_escHtml(s._id)}')">
+          <div class="manage-item-name">${_escHtml(s.name)}</div>
           <div class="manage-item-sub">${s.chapters.length} chapters</div>
         </div>
-        <button class="edit-btn" ${upDisabled} onclick="moveSubject('${b._id}','${s._id}','up')"><i class="ti ti-arrow-up"></i></button>
-        <button class="edit-btn" ${downDisabled} onclick="moveSubject('${b._id}','${s._id}','down')"><i class="ti ti-arrow-down"></i></button>
-        <button class="edit-btn" title="Copy to another batch" onclick="openCopySubject('${b._id}','${s._id}')"><i class="ti ti-copy"></i></button>
-        <button class="edit-btn" onclick="openEdit('subject','${b._id}','${s._id}')"><i class="ti ti-pencil"></i></button>
-        <button class="del-btn" onclick="delSubject('${b._id}','${s._id}')"><i class="ti ti-trash"></i></button>
+        <button class="edit-btn" ${upDisabled} onclick="moveSubject('${_escHtml(b._id)}','${_escHtml(s._id)}','up')"><i class="ti ti-arrow-up"></i></button>
+        <button class="edit-btn" ${downDisabled} onclick="moveSubject('${_escHtml(b._id)}','${_escHtml(s._id)}','down')"><i class="ti ti-arrow-down"></i></button>
+        <button class="edit-btn" title="Copy to another batch" onclick="openCopySubject('${_escHtml(b._id)}','${_escHtml(s._id)}')"><i class="ti ti-copy"></i></button>
+        <button class="edit-btn" onclick="openEdit('subject','${_escHtml(b._id)}','${_escHtml(s._id)}')"><i class="ti ti-pencil"></i></button>
+        <button class="del-btn" onclick="delSubject('${_escHtml(b._id)}','${_escHtml(s._id)}')"><i class="ti ti-trash"></i></button>
       </div>`;
     });
 
@@ -3026,15 +3058,15 @@ function _renderManageLevel() {
       var downDisabled = idx === s.chapters.length - 1 ? 'disabled style="opacity:0.3;cursor:default"' : '';
       html += `<div class="manage-item">
         <span class="manage-item-icon">📂</span>
-        <div class="manage-item-info" style="cursor:pointer" onclick="_mDrill('lectures','${b._id}','${s._id}','${c._id}')">
-          <div class="manage-item-name">${c.name} ${cs}</div>
+        <div class="manage-item-info" style="cursor:pointer" onclick="_mDrill('lectures','${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(c._id)}')">
+          <div class="manage-item-name">${_escHtml(c.name)} ${cs}</div>
           <div class="manage-item-sub">${lecCount} lectures</div>
         </div>
-        <button class="edit-btn" ${upDisabled} onclick="moveChapter('${b._id}','${s._id}','${c._id}','up')"><i class="ti ti-arrow-up"></i></button>
-        <button class="edit-btn" ${downDisabled} onclick="moveChapter('${b._id}','${s._id}','${c._id}','down')"><i class="ti ti-arrow-down"></i></button>
-        <button class="edit-btn" title="Copy to another batch" onclick="openCopyChapter('${b._id}','${s._id}','${c._id}')"><i class="ti ti-copy"></i></button>
-        <button class="edit-btn" onclick="openEdit('chapter','${b._id}','${s._id}','${c._id}')"><i class="ti ti-pencil"></i></button>
-        <button class="del-btn" onclick="delChapter('${b._id}','${s._id}','${c._id}')"><i class="ti ti-trash"></i></button>
+        <button class="edit-btn" ${upDisabled} onclick="moveChapter('${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(c._id)}','up')"><i class="ti ti-arrow-up"></i></button>
+        <button class="edit-btn" ${downDisabled} onclick="moveChapter('${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(c._id)}','down')"><i class="ti ti-arrow-down"></i></button>
+        <button class="edit-btn" title="Copy to another batch" onclick="openCopyChapter('${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(c._id)}')"><i class="ti ti-copy"></i></button>
+        <button class="edit-btn" onclick="openEdit('chapter','${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(c._id)}')"><i class="ti ti-pencil"></i></button>
+        <button class="del-btn" onclick="delChapter('${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(c._id)}')"><i class="ti ti-trash"></i></button>
       </div>`;
     });
 
@@ -3043,18 +3075,17 @@ function _renderManageLevel() {
     var s = b && b.subjects.find(x => x._id === _mState.sid);
     var ch = s && s.chapters.find(x => x._id === _mState.cid);
     if (!ch) return;
-    // Show units with edit/delete buttons
     if (ch.units && ch.units.length) {
       html += '<div style="font-size:11px;font-weight:600;color:var(--text2);letter-spacing:1px;text-transform:uppercase;padding:8px 0 6px">Units</div>';
       ch.units.forEach(u => {
         html += `<div class="manage-item">
           <span class="manage-item-icon">📁</span>
           <div class="manage-item-info">
-            <div class="manage-item-name">${u.name}</div>
+            <div class="manage-item-name">${_escHtml(u.name)}</div>
             <div class="manage-item-sub">${u.lectures.length} lectures</div>
           </div>
-          <button class="edit-btn" onclick="openEdit('unit','${b._id}','${s._id}','${ch._id}','${u._id}','')"><i class="ti ti-pencil"></i></button>
-          <button class="del-btn" onclick="delUnit('${b._id}','${s._id}','${ch._id}','${u._id}')"><i class="ti ti-trash"></i></button>
+          <button class="edit-btn" onclick="openEdit('unit','${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(ch._id)}','${_escHtml(u._id)}','')"><i class="ti ti-pencil"></i></button>
+          <button class="del-btn" onclick="delUnit('${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(ch._id)}','${_escHtml(u._id)}')"><i class="ti ti-trash"></i></button>
         </div>`;
       });
       html += '<div style="font-size:11px;font-weight:600;color:var(--text2);letter-spacing:1px;text-transform:uppercase;padding:12px 0 6px">Lectures (in units)</div>';
@@ -3064,17 +3095,16 @@ function _renderManageLevel() {
           html += `<div class="manage-item">
             <span class="manage-item-icon" style="font-size:13px">▶</span>
             <div class="manage-item-info">
-              <div class="manage-item-name">${l.name} ${lcs}</div>
-              <div class="manage-item-sub">${u.name}</div>
+              <div class="manage-item-name">${_escHtml(l.name)} ${lcs}</div>
+              <div class="manage-item-sub">${_escHtml(u.name)}</div>
             </div>
-            <button class="edit-btn" onclick="openEdit('lecture','${b._id}','${s._id}','${ch._id}','${u._id}','${l._id}')"><i class="ti ti-pencil"></i></button>
-            <button class="edit-btn" title="Copy to another batch/chapter" onclick="openCopyLecture('${b._id}','${s._id}','${ch._id}','${u._id}','${l._id}')"><i class="ti ti-copy"></i></button>
-            <button class="del-btn" onclick="delLecture('${b._id}','${s._id}','${ch._id}','${u._id}','${l._id}')"><i class="ti ti-trash"></i></button>
+            <button class="edit-btn" onclick="openEdit('lecture','${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(ch._id)}','${_escHtml(u._id)}','${_escHtml(l._id)}')"><i class="ti ti-pencil"></i></button>
+            <button class="edit-btn" title="Copy to another batch/chapter" onclick="openCopyLecture('${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(ch._id)}','${_escHtml(u._id)}','${_escHtml(l._id)}')"><i class="ti ti-copy"></i></button>
+            <button class="del-btn" onclick="delLecture('${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(ch._id)}','${_escHtml(u._id)}','${_escHtml(l._id)}')"><i class="ti ti-trash"></i></button>
           </div>`;
         });
       });
     }
-    // Direct lectures (no unit)
     if (ch.lectures && ch.lectures.length) {
       html += '<div style="font-size:11px;font-weight:600;color:var(--text2);letter-spacing:1px;text-transform:uppercase;padding:12px 0 6px">Direct Lectures</div>';
       ch.lectures.forEach(l => {
@@ -3082,12 +3112,12 @@ function _renderManageLevel() {
         html += `<div class="manage-item">
           <span class="manage-item-icon" style="font-size:13px">▶</span>
           <div class="manage-item-info">
-            <div class="manage-item-name">${l.name} ${lcs}</div>
-            <div class="manage-item-sub">${ch.name}</div>
+            <div class="manage-item-name">${_escHtml(l.name)} ${lcs}</div>
+            <div class="manage-item-sub">${_escHtml(ch.name)}</div>
           </div>
-          <button class="edit-btn" onclick="openEdit('lecture','${b._id}','${s._id}','${ch._id}','','${l._id}')"><i class="ti ti-pencil"></i></button>
-          <button class="edit-btn" title="Copy to another batch/chapter" onclick="openCopyLecture('${b._id}','${s._id}','${ch._id}','','${l._id}')"><i class="ti ti-copy"></i></button>
-          <button class="del-btn" onclick="delLecture('${b._id}','${s._id}','${ch._id}','','${l._id}')"><i class="ti ti-trash"></i></button>
+          <button class="edit-btn" onclick="openEdit('lecture','${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(ch._id)}','','${_escHtml(l._id)}')"><i class="ti ti-pencil"></i></button>
+          <button class="edit-btn" title="Copy to another batch/chapter" onclick="openCopyLecture('${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(ch._id)}','','${_escHtml(l._id)}')"><i class="ti ti-copy"></i></button>
+          <button class="del-btn" onclick="delLecture('${_escHtml(b._id)}','${_escHtml(s._id)}','${_escHtml(ch._id)}','','${_escHtml(l._id)}')"><i class="ti ti-trash"></i></button>
         </div>`;
       });
     }
@@ -3166,12 +3196,13 @@ async function openEdit(type, bid, sid, cid, uid, lid) {
   if (type === 'batch') {
     var b = batches.find(x => x._id === bid);
     title = 'Edit Batch';
-    body = `<div class="form-group"><label class="form-label">Batch Name</label><input class="form-input" id="ei_name" value="${b.name}"></div>
-            <div class="form-group"><label class="form-label">Description</label><input class="form-input" id="ei_desc" value="${b.description||''}"></div>
+    var ePic = _safePic(b.pic);
+    body = `<div class="form-group"><label class="form-label">Batch Name</label><input class="form-input" id="ei_name" value="${_escHtml(b.name)}"></div>
+            <div class="form-group"><label class="form-label">Description</label><input class="form-input" id="ei_desc" value="${_escHtml(b.description||'')}"></div>
             <div class="form-group">
               <label class="form-label">Batch Image</label>
               <div id="ei_pic_preview" onclick="document.getElementById('ei_pic_input').click()" style="width:100%;height:90px;border-radius:10px;border:2px dashed var(--border);overflow:hidden;cursor:pointer;display:flex;align-items:center;justify-content:center;background:var(--surface2)">
-                ${b.pic ? '<img src="' + b.pic + '" style="width:100%;height:100%;object-fit:cover">' : '<span style="font-size:11px;color:var(--text3)">📷 Tap to add image</span>'}
+                ${ePic ? '<img src="' + ePic + '" style="width:100%;height:100%;object-fit:cover">' : '<span style="font-size:11px;color:var(--text3)">📷 Tap to add image</span>'}
               </div>
               <input type="file" id="ei_pic_input" accept="image/*" style="display:none" onchange="handleEditPic(event)">
               ${b.pic ? '<button onclick="clearEditPic()" style="margin-top:6px;background:none;border:1px solid var(--red);color:var(--red);border-radius:8px;padding:4px 12px;font-size:11px;font-weight:600;cursor:pointer;width:100%">🗑 Remove Image</button>' : ''}
@@ -3182,7 +3213,7 @@ async function openEdit(type, bid, sid, cid, uid, lid) {
             </div>
             <div class="form-group" style="display:flex;align-items:center;gap:10px">
               <label class="form-label" style="white-space:nowrap;margin:0">💰 Price (₹)</label>
-              <input class="form-input" id="ei_price" type="number" value="${b.price||0}" min="0" style="flex:1">
+              <input class="form-input" id="ei_price" type="number" value="${_escHtml(b.price||0)}" min="0" style="flex:1">
             </div>
             <div class="form-group" style="display:flex;flex-direction:column;gap:10px;padding:10px 12px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--radius-sm)">
               <div style="display:flex;align-items:center;gap:10px">
@@ -3194,11 +3225,11 @@ async function openEdit(type, bid, sid, cid, uid, lid) {
               <div id="ei_redeemCostGroup" style="display:${b.rewardEligible===false?'none':'flex'};gap:10px">
                 <div style="flex:1">
                   <label class="form-label" style="font-size:11px;white-space:nowrap">⭐ 24h cost</label>
-                  <input class="form-input" id="ei_redeemCost24h" type="number" value="${b.redeemCost24h!=null?b.redeemCost24h:''}" placeholder="default 10" min="0" style="width:100%">
+                  <input class="form-input" id="ei_redeemCost24h" type="number" value="${b.redeemCost24h!=null?_escHtml(b.redeemCost24h):''}" placeholder="default 10" min="0" style="width:100%">
                 </div>
                 <div style="flex:1">
                   <label class="form-label" style="font-size:11px;white-space:nowrap">⭐ 7d cost</label>
-                  <input class="form-input" id="ei_redeemCost7d" type="number" value="${b.redeemCost7d!=null?b.redeemCost7d:''}" placeholder="default 50" min="0" style="width:100%">
+                  <input class="form-input" id="ei_redeemCost7d" type="number" value="${b.redeemCost7d!=null?_escHtml(b.redeemCost7d):''}" placeholder="default 50" min="0" style="width:100%">
                 </div>
               </div>
               <div style="font-size:10px;color:var(--text3)">Leave blank to use the site-wide default cost for that tier.</div>
@@ -3207,8 +3238,8 @@ async function openEdit(type, bid, sid, cid, uid, lid) {
     var b = batches.find(x => x._id === bid);
     var s = b && b.subjects.find(x => x._id === sid);
     title = 'Edit Subject';
-    body = `<div class="form-group"><label class="form-label">Subject Name</label><input class="form-input" id="ei_name" value="${s.name}"></div>
-            <div class="form-group"><label class="form-label">Icon (emoji)</label><input class="form-input" id="ei_icon" value="${s.icon}" maxlength="4" style="font-size:20px"></div>
+    body = `<div class="form-group"><label class="form-label">Subject Name</label><input class="form-input" id="ei_name" value="${_escHtml(s.name)}"></div>
+            <div class="form-group"><label class="form-label">Icon (emoji)</label><input class="form-input" id="ei_icon" value="${_escHtml(s.icon)}" maxlength="4" style="font-size:20px"></div>
             <div class="form-group"><label class="form-label">Color</label>
               <select class="form-select" id="ei_color">
                 <option value="#4f8ef7" ${s.color==='#4f8ef7'?'selected':''}>🔵 Blue</option>
@@ -3225,7 +3256,7 @@ async function openEdit(type, bid, sid, cid, uid, lid) {
     var s = b && b.subjects.find(x => x._id === sid);
     var c = s && s.chapters.find(x => x._id === cid);
     title = 'Edit Chapter';
-    body = `<div class="form-group"><label class="form-label">Chapter Name</label><input class="form-input" id="ei_name" value="${c.name}"></div>
+    body = `<div class="form-group"><label class="form-label">Chapter Name</label><input class="form-input" id="ei_name" value="${_escHtml(c.name)}"></div>
             <div class="form-group" style="display:flex;align-items:center;gap:10px;padding:10px 12px;background:var(--surface2);border-radius:var(--radius-sm)">
               <input type="checkbox" id="ei_comingSoon" ${c.comingSoon?'checked':''} style="width:18px;height:18px;cursor:pointer;accent-color:var(--accent)">
               <label for="ei_comingSoon" style="font-size:13px;font-weight:500;cursor:pointer">Mark as Coming Soon 🔜</label>
@@ -3236,9 +3267,8 @@ async function openEdit(type, bid, sid, cid, uid, lid) {
     var c = s && s.chapters.find(x => x._id === cid);
     var u = c && c.units.find(x => x._id === uid);
     title = 'Edit Unit';
-    body = `<div class="form-group"><label class="form-label">Unit Name</label><input class="form-input" id="ei_name" value="${u.name}"></div>`;
+    body = `<div class="form-group"><label class="form-label">Unit Name</label><input class="form-input" id="ei_name" value="${_escHtml(u.name)}"></div>`;
   } else if (type === 'lecture') {
-    // Fetch fresh batch data directly — cached batches may have stripped links for premium batches
     var freshBatch = await apiFetch(`/api/batches/${bid}`).catch(() => null);
     var fb = freshBatch || batches.find(x => x._id === bid);
     var s = fb && (fb.subjects || []).find(x => x._id === sid);
@@ -3247,9 +3277,9 @@ async function openEdit(type, bid, sid, cid, uid, lid) {
       ? (c && (c.units||[]).find(x => x._id === uid) && (c.units||[]).find(x => x._id === uid).lectures.find(x => x._id === lid))
       : (c && (c.lectures||[]).find(x => x._id === lid));
     title = 'Edit Lecture';
-    body = `<div class="form-group"><label class="form-label">Lecture Name</label><input class="form-input" id="ei_name" value="${lec.name}"></div>
-            <div class="form-group"><label class="form-label">Bot Link</label><input class="form-input" id="ei_link" value="${lec.link||''}"></div>
-            <div class="form-group"><label class="form-label">Notes Link <span style="color:var(--text3)">(optional)</span></label><input class="form-input" id="ei_notes" value="${lec.notes||''}"></div>
+    body = `<div class="form-group"><label class="form-label">Lecture Name</label><input class="form-input" id="ei_name" value="${_escHtml(lec.name)}"></div>
+            <div class="form-group"><label class="form-label">Bot Link</label><input class="form-input" id="ei_link" value="${_escHtml(lec.link||'')}"></div>
+            <div class="form-group"><label class="form-label">Notes Link <span style="color:var(--text3)">(optional)</span></label><input class="form-input" id="ei_notes" value="${_escHtml(lec.notes||'')}"></div>
             <div class="form-group" style="display:flex;align-items:center;gap:10px;padding:10px 12px;background:linear-gradient(135deg,rgba(79,142,247,0.08),rgba(124,92,191,0.05));border:1px solid rgba(79,142,247,0.25);border-radius:var(--radius-sm)">
               <input type="checkbox" id="ei_isDemo" ${lec.isDemo?'checked':''} style="width:18px;height:18px;cursor:pointer;accent-color:var(--accent)">
               <label for="ei_isDemo" style="font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px"><i class="ti ti-player-play" style="color:var(--accent);font-size:14px"></i> Mark as Demo Lecture <span class="demo-badge">DEMO</span></label>
@@ -3359,19 +3389,20 @@ function openDemoModal(bid) {
     listEl.innerHTML = '<div class="empty"><i class="ti ti-video"></i>No demo lectures yet</div>';
   } else {
     listEl.innerHTML = demos.map((l, i) => {
+      _popupLectures[l._id] = l;
       var watched = isLectureWatched(l._id);
       return `
       <div class="lec-row${watched ? ' lec-watched' : ''}">
         <div class="lec-num">${i+1}</div>
         <div class="lec-info">
-          <div class="lec-name">${l.name} <span class="demo-badge" style="margin-left:4px">DEMO</span></div>
-          <div class="lec-sub" style="font-size:10px;color:var(--text2);margin-top:2px">${l._subj} · ${l._chap}${l._unit ? ' · ' + l._unit : ''}</div>
+          <div class="lec-name">${_escHtml(l.name)} <span class="demo-badge" style="margin-left:4px">DEMO</span></div>
+          <div class="lec-sub" style="font-size:10px;color:var(--text2);margin-top:2px">${_escHtml(l._subj)} · ${_escHtml(l._chap)}${l._unit ? ' · ' + _escHtml(l._unit) : ''}</div>
           <div class="lec-mini-btns" style="margin-top:6px">
-            ${l.link ? `<button class="lec-mini-btn lec-mini-watch" data-lid="${l._id}" onclick="markLectureWatched('${l._id}');openLecLink('${l.link}','lecture')"><i class="ti ti-player-play-filled"></i> Watch</button>` : ''}
-            ${l.notes ? `<button class="lec-mini-btn lec-mini-notes" onclick="openLecLink('${l.notes}','notes')"><i class="ti ti-notes"></i> Notes</button>` : ''}
+            ${l.link ? `<button class="lec-mini-btn lec-mini-watch" data-lid="${_escHtml(l._id)}" data-bid="${_escHtml(bid)}" onclick="markLectureWatched(this.dataset.lid);openLecLink(_popupLectures[this.dataset.lid].link,'lecture',this.dataset.lid,this.dataset.bid)"><i class="ti ti-player-play-filled"></i> Watch</button>` : ''}
+            ${l.notes ? `<button class="lec-mini-btn lec-mini-notes" data-lid="${_escHtml(l._id)}" data-bid="${_escHtml(bid)}" onclick="openLecLink(_popupLectures[this.dataset.lid].notes,'notes',this.dataset.lid,this.dataset.bid)"><i class="ti ti-notes"></i> Notes</button>` : ''}
           </div>
         </div>
-        <button class="lec-watched-check${watched ? ' watched' : ''}" data-lid="${l._id}" onclick="event.stopPropagation();toggleLectureWatched('${l._id}')" title="${watched ? 'Mark as unwatched' : 'Mark as watched'}"><i class="ti ti-check"></i></button>
+        <button class="lec-watched-check${watched ? ' watched' : ''}" data-lid="${_escHtml(l._id)}" onclick="event.stopPropagation();toggleLectureWatched(this.dataset.lid)" title="${watched ? 'Mark as unwatched' : 'Mark as watched'}"><i class="ti ti-check"></i></button>
       </div>`;
     }).join('');
   }
@@ -3806,8 +3837,8 @@ async function downloadPayQr() {
     setTimeout(() => URL.revokeObjectURL(blobUrl), 3000);
     _notify('QR saved to your Downloads folder (not Gallery) — open it from there to scan.', 'success');
   } catch (e) {
-    if (e && e.name === 'AbortError') { btn.innerHTML = originalText; btn.disabled = false; return; } // user cancelled share sheet
-    window.open(src, '_blank');
+    if (e && e.name === 'AbortError') { btn.innerHTML = originalText; btn.disabled = false; return; }
+    _safeOpenTab(src);
     _notify('Could not auto-save — opened QR in a new tab, long-press it and choose "Save to Photos".', 'error');
   } finally {
     if (!(tg && typeof tg.downloadFile === 'function')) {
@@ -3897,13 +3928,13 @@ async function _loadPremiumUsers() {
       <div class="manage-item" style="gap:10px">
         <div style="width:32px;height:32px;border-radius:50%;background:linear-gradient(135deg,#f59e0b,#d97706);display:flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0">👤</div>
         <div class="manage-item-info">
-          <div class="manage-item-name" style="font-family:monospace;font-size:13px">${uid}</div>
+          <div class="manage-item-name" style="font-family:monospace;font-size:13px">${_escHtml(uid)}</div>
           <div class="manage-item-sub">Telegram UID</div>
         </div>
-        <button class="del-btn" onclick="removePremiumUser('${uid}')" title="Remove"><i class="ti ti-trash"></i></button>
+        <button class="del-btn" onclick="removePremiumUser('${_escHtml(uid)}')" title="Remove"><i class="ti ti-trash"></i></button>
       </div>`).join('');
   } catch(e) {
-    listEl.innerHTML = '<div style="text-align:center;padding:16px;color:var(--red);font-size:13px">Load failed: ' + e.message + '</div>';
+    listEl.innerHTML = '<div style="text-align:center;padding:16px;color:var(--red);font-size:13px">Load failed: ' + _escHtml(e.message) + '</div>';
   }
 }
 
@@ -4187,19 +4218,19 @@ function _updateLectureRowUI(lid, watched) {
 function _lecRowHtml(l, i) {
   _popupLectures[l._id] = l;
   var watched = isLectureWatched(l._id);
-  var checkBtn = `<button class="lec-watched-check${watched ? ' watched' : ''}" data-lid="${l._id}" onclick="event.stopPropagation();toggleLectureWatched(this.dataset.lid)" title="${watched ? 'Mark as unwatched' : 'Mark as watched'}"><i class="ti ti-check"></i></button>`;
+  var checkBtn = `<button class="lec-watched-check${watched ? ' watched' : ''}" data-lid="${_escHtml(l._id)}" onclick="event.stopPropagation();toggleLectureWatched(this.dataset.lid)" title="${watched ? 'Mark as unwatched' : 'Mark as watched'}"><i class="ti ti-check"></i></button>`;
   var body = l.comingSoon
     ? '<div style="margin-top:6px"><span class="coming-soon-badge">🔜 Coming Soon</span></div>'
     : `<div class="lec-mini-btns">
         ${l.isDemo ? '<span class="demo-badge" style="margin-right:4px">DEMO</span>' : ''}
-        ${l.link ? `<button class="lec-mini-btn lec-mini-watch" data-lid="${l._id}" onclick="markLectureWatched(this.dataset.lid);openLecLink(_popupLectures[this.dataset.lid].link,'lecture')"><i class="ti ti-player-play-filled"></i> Lecture</button>` : ''}
-        ${l.notes ? `<button class="lec-mini-btn lec-mini-notes" data-lid="${l._id}" onclick="openLecLink(_popupLectures[this.dataset.lid].notes,'notes')"><i class="ti ti-notes"></i> Notes</button>` : ''}
+        ${l.link ? `<button class="lec-mini-btn lec-mini-watch" data-lid="${_escHtml(l._id)}" data-bid="${_escHtml(_currentOpenBid||'')}" onclick="markLectureWatched(this.dataset.lid);openLecLink(_popupLectures[this.dataset.lid].link,'lecture',this.dataset.lid,this.dataset.bid)"><i class="ti ti-player-play-filled"></i> Lecture</button>` : ''}
+        ${l.notes ? `<button class="lec-mini-btn lec-mini-notes" data-lid="${_escHtml(l._id)}" data-bid="${_escHtml(_currentOpenBid||'')}" onclick="openLecLink(_popupLectures[this.dataset.lid].notes,'notes',this.dataset.lid,this.dataset.bid)"><i class="ti ti-notes"></i> Notes</button>` : ''}
       </div>`;
   return `
     <div class="lec-row${watched ? ' lec-watched' : ''}">
       <div class="lec-num">${i + 1}</div>
       <div class="lec-info">
-        <div class="lec-name">${l.name}</div>
+        <div class="lec-name">${_escHtml(l.name)}</div>
         ${body}
       </div>
       ${checkBtn}
@@ -4233,19 +4264,30 @@ function _nextAdFormat() {
 
 // Lecture and notes buttons always open content directly.
 // No third-click advertisements or ad-related restrictions here.
-async function openLecLink(codeOrLink, type) {
+async function openLecLink(codeOrLink, type, lid, bid) {
   if (!codeOrLink) return openLink('', type || 'lecture');
+  if (codeOrLink === 'srv0') {
+    var targetBid = bid || _currentOpenBid;
+    if (!targetBid || !lid) { toast('Please select this item from its chapter.', 'error'); return; }
+    try {
+      var res = await apiFetch('/api/lectures/send', 'POST', { batchId: targetBid, items: [{ lectureId: lid, type: type === 'notes' ? 'notes' : 'lecture' }] });
+      if (res && res.link) return openLink(res.link, type || 'lecture');
+      if (res && res.external && res.external[0] && res.external[0].url) return openLink(res.external[0].url, type || 'notes');
+      toast('Could not open this item. Check access or try again.', 'error');
+    } catch (e) {
+      toast('Could not prepare link. Please try again.', 'error');
+    }
+    return;
+  }
 
   var url;
   if (codeOrLink.startsWith('http')) {
-    // Legacy full link — extract code and rebuild with current bot username
     var match = codeOrLink.match(/[?&]start=([^&]+)/);
     var code = match ? match[1] : null;
     url = code && window._botUsername
       ? 'https://t.me/' + window._botUsername + '?start=' + code
-      : codeOrLink; // fallback to original if no match
+      : codeOrLink;
   } else {
-    // New format — just the code
     url = 'https://t.me/' + (window._botUsername || '') + '?start=' + codeOrLink;
   }
   openLink(url, type || 'lecture');
@@ -4403,9 +4445,9 @@ function renderAdsFreeBanner() {
 async function loadAccess() {
   if (canBypassRestrictions()) return;
 
-  // Load from cache instantly — prevents timer blink
   try {
-    var cached = localStorage.getItem('edubot_access_expires');
+    localStorage.removeItem('edubot_access_expires');
+    var cached = localStorage.getItem(_accessCacheKey());
     if (cached && new Date(cached) > new Date()) {
       accessExpiresAt = cached;
     }
@@ -4415,14 +4457,15 @@ async function loadAccess() {
   try {
     userId = getUserId();
     var r = await fetchAuth('/api/access/' + userId);
+    if (r.status === 401 || r.status === 403) { _purgeUserCaches(); accessExpiresAt = null; return; }
     var data = await r.json();
     if (typeof data.claimsToday === 'number') claimsToday = data.claimsToday;
     if (data.hasAccess && data.expiresAt) {
       accessExpiresAt = data.expiresAt;
-      localStorage.setItem('edubot_access_expires', data.expiresAt);
+      localStorage.setItem(_accessCacheKey(), data.expiresAt);
     } else {
       accessExpiresAt = null;
-      localStorage.removeItem('edubot_access_expires');
+      localStorage.removeItem(_accessCacheKey());
     }
   } catch(e) { /* cached value will be used */ }
 }
@@ -4816,7 +4859,7 @@ async function claimAccess() {
     _adToken = null;
     adWatched = false;
     accessExpiresAt = data.expiresAt;
-    localStorage.setItem('edubot_access_expires', data.expiresAt);
+    localStorage.setItem(_accessCacheKey(), data.expiresAt);
     if (typeof data.claimsToday === 'number') claimsToday = data.claimsToday;
     renderAccessCard();
     startCountdown();
@@ -4907,9 +4950,9 @@ function _renderFjChannels() {
   if (!list) return;
   list.innerHTML = _fjChannels.map(function(ch) {
     // Avatar: photo from API, else gradient initial
-    var initial = (ch.name || '?').charAt(0).toUpperCase();
+    var initial = _escFj((ch.name || '?').charAt(0).toUpperCase());
     var avatarHtml = ch.photoUrl
-      ? '<img src="' + _escFj(ch.photoUrl) + '" style="width:100%;height:100%;object-fit:cover;border-radius:50%;" onerror="this.parentNode.innerHTML=\'<span style=&quot;font-size:18px;font-weight:700;color:#fff&quot;>' + initial + '</span>\'">'
+      ? '<img src="' + _escFj(ch.photoUrl) + '" style="width:100%;height:100%;object-fit:cover;border-radius:50%;" onerror="this.parentNode.textContent=\'' + initial + '\'">'
       : '<span style="font-size:18px;font-weight:700;color:#fff">' + initial + '</span>';
 
     // Join button — only for unjoined channels, using the link from API or env
@@ -4940,12 +4983,14 @@ function _escFj(s) {
 }
 
 function fjOpenChannel(link) {
-  if (tg && /^https?:\/\/t\.me\//i.test(link) && typeof tg.openTelegramLink === 'function') {
-    tg.openTelegramLink(link);
+  var safe = _safeUrl(link);
+  if (!safe) { toast('Unsafe link', 'error'); return; }
+  if (tg && /^https?:\/\/t\.me\//i.test(safe) && typeof tg.openTelegramLink === 'function') {
+    tg.openTelegramLink(safe);
   } else if (tg && tg.openLink) {
-    tg.openLink(link, { try_instant_view: false });
+    tg.openLink(safe, { try_instant_view: false });
   } else {
-    window.open(link, '_blank');
+    _safeOpenTab(safe);
   }
 }
 
@@ -5014,6 +5059,9 @@ async function checkBanStatus() {
   try {
     var data = await apiFetch('/api/banned/me');
     if (data && data.banned) {
+      _purgeUserCaches();
+      batches = [];
+      accessExpiresAt = null;
       document.getElementById('banGate').classList.remove('hidden');
       return true;
     }
@@ -5197,9 +5245,9 @@ function showLecturePopup(lid) {
   var lecture = _popupLectures[lid];
   if (!lecture) return;
   if (lecture.link) {
-    openLecLink(lecture.link);
+    openLecLink(lecture.link, 'lecture', lid, _currentOpenBid);
   } else if (lecture.notes) {
-    openLink(lecture.notes, 'notes');
+    openLecLink(lecture.notes, 'notes', lid, _currentOpenBid);
   } else {
     toast('No links available!', 'error');
   }
@@ -5792,8 +5840,8 @@ function handleContact(){
     clearTimeout(_contactTimer);
     var _cl = window._contactLink || ('https://t.me/' + (window._botUsername||''));
     if (tg && /^https?:\/\/t\.me\//i.test(_cl) && typeof tg.openTelegramLink === 'function') { tg.openTelegramLink(_cl); }
-    else if (tg) { tg.openLink(_cl,{try_instant_view:false}); }
-    else { window.open(_cl,'_blank'); }
+    else if (tg && /^https?:\/\//i.test(_cl)) { tg.openLink(_cl,{try_instant_view:false}); }
+    else { _safeOpenTab(_cl); }
     collapseContact();
   }
 }
@@ -5862,7 +5910,7 @@ function shareReferLink() {
   } else if (tg && tg.openLink) {
     tg.openLink(shareUrl, { try_instant_view: false });
   } else {
-    window.open(shareUrl, '_blank');
+    _safeOpenTab(shareUrl);
   }
 }
 
@@ -5930,7 +5978,7 @@ function shareGiveawayLink() {
   } else if (tg && tg.openLink) {
     tg.openLink(shareUrl, { try_instant_view: false });
   } else {
-    window.open(shareUrl, '_blank');
+    _safeOpenTab(shareUrl);
   }
 }
 
@@ -5941,7 +5989,7 @@ function openBotChat() {
   } else if (tg && tg.openLink) {
     tg.openLink(url, { try_instant_view: false });
   } else {
-    window.open(url, '_blank');
+    _safeOpenTab(url);
   }
 }
 
@@ -6035,19 +6083,6 @@ function _relativeTime(isoStr) {
   return new Date(isoStr).toLocaleDateString('en-IN', { day:'numeric', month:'short' });
 }
 
-function _escHtml(str) {
-  return String(str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-}
-
-function openAnnouncements() {
-  var adminForm = document.getElementById('annAdminForm');
-  if (adminForm) adminForm.style.display = hasAdminPower('announcements') ? 'block' : 'none';
-  localStorage.setItem('ann_last_seen', new Date().toISOString());
-  _updateBellBadge();
-  _renderAnnList();
-  document.getElementById('annModal').classList.add('show');
-}
-
 function _renderAnnList() {
   var list = document.getElementById('annList');
   var lastSeen = _getLastSeen();
@@ -6060,7 +6095,7 @@ function _renderAnnList() {
     var isNew = a.createdAt > lastSeen;
     return '<div class="ann-card">' +
       '<div class="ann-card-top">' +
-        '<div class="ann-card-emoji">' + (a.emoji || '📢') + '</div>' +
+        '<div class="ann-card-emoji">' + _escHtml(a.emoji || '📢') + '</div>' +
         '<div class="ann-card-info">' +
           '<div class="ann-card-heading">' + _escHtml(a.heading) + '</div>' +
           '<div class="ann-card-body">' + _escHtml(a.body) + '</div>' +
@@ -6069,7 +6104,7 @@ function _renderAnnList() {
       '<div class="ann-card-footer">' +
         '<span class="ann-card-date"><i class="ti ti-clock" style="font-size:11px"></i> ' + _relativeTime(a.createdAt) + '</span>' +
         (hasAdminPower('announcements')
-          ? '<button onclick="deleteAnnouncement(\'' + a._id + '\')" style="background:none;border:none;color:var(--text3);cursor:pointer;padding:3px 6px;border-radius:6px;display:flex;align-items:center;gap:3px;font-size:13px"><i class="ti ti-trash"></i></button>'
+          ? '<button onclick="deleteAnnouncement(\'' + _escHtml(a._id) + '\')" style="background:none;border:none;color:var(--text3);cursor:pointer;padding:3px 6px;border-radius:6px;display:flex;align-items:center;gap:3px;font-size:13px"><i class="ti ti-trash"></i></button>'
           : (isNew ? '<span class="ann-new-badge">NEW</span>' : '')) +
       '</div>' +
     '</div>';
@@ -6125,7 +6160,7 @@ async function adminLoadCoupons() {
   var sel = document.getElementById('cpnBatchSelect');
   if (sel) {
     sel.innerHTML = batches.map(function(b) {
-      return '<option value="' + b._id + '">' + b.name + '</option>';
+      return '<option value="' + _escHtml(b._id) + '">' + _escHtml(b.name) + '</option>';
     }).join('');
   }
 
@@ -6141,12 +6176,11 @@ async function adminLoadCoupons() {
       var expStr = new Date(c.expiresAt).toLocaleDateString('en-IN', { day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
       var statusColor = !c.isActive ? 'var(--text3)' : expired ? 'var(--red)' : 'var(--green)';
       var statusLabel = !c.isActive ? 'Inactive' : expired ? 'Expired' : 'Active';
-      // Batch names
       var batchLabel = '';
       if (c.batchIds && c.batchIds.length > 0) {
         var names = c.batchIds.map(function(id) {
           var b = batches.find(function(x){ return x._id === id; });
-          return b ? b.name : id;
+          return _escHtml(b ? b.name : id);
         });
         batchLabel = '<div style="font-size:10px;color:var(--accent);margin-top:2px">📚 ' + names.join(', ') + '</div>';
       } else {
@@ -6156,16 +6190,16 @@ async function adminLoadCoupons() {
         '<div style="display:flex;align-items:center;gap:8px">' +
           '<div style="font-size:15px">🎟</div>' +
           '<div style="flex:1">' +
-            '<div style="font-size:13px;font-weight:700;font-family:monospace;letter-spacing:1px">' + c.code + '</div>' +
-            '<div style="font-size:11px;color:var(--text2)">' + c.discountPct + '% off &nbsp;·&nbsp; Expires: ' + expStr + '</div>' +
+            '<div style="font-size:13px;font-weight:700;font-family:monospace;letter-spacing:1px">' + _escHtml(c.code) + '</div>' +
+            '<div style="font-size:11px;color:var(--text2)">' + _escHtml(c.discountPct) + '% off &nbsp;·&nbsp; Expires: ' + _escHtml(expStr) + '</div>' +
             batchLabel +
           '</div>' +
           '<span style="font-size:10px;font-weight:700;color:' + statusColor + '">' + statusLabel + '</span>' +
         '</div>' +
         '<div style="display:flex;gap:6px">' +
-          '<button onclick="adminToggleCoupon(\'' + c._id + '\')" style="flex:1;background:var(--surface3);border:none;color:var(--text);font-size:11px;font-weight:600;padding:5px 10px;border-radius:6px;cursor:pointer">' +
+          '<button onclick="adminToggleCoupon(\'' + _escHtml(c._id) + '\')" style="flex:1;background:var(--surface3);border:none;color:var(--text);font-size:11px;font-weight:600;padding:5px 10px;border-radius:6px;cursor:pointer">' +
             (c.isActive ? '⏸ Deactivate' : '▶ Activate') + '</button>' +
-          '<button onclick="adminDeleteCoupon(\'' + c._id + '\')" style="background:none;border:1px solid rgba(239,68,68,0.3);color:var(--red);font-size:11px;padding:5px 10px;border-radius:6px;cursor:pointer"><i class="ti ti-trash"></i></button>' +
+          '<button onclick="adminDeleteCoupon(\'' + _escHtml(c._id) + '\')" style="background:none;border:1px solid rgba(239,68,68,0.3);color:var(--red);font-size:11px;padding:5px 10px;border-radius:6px;cursor:pointer"><i class="ti ti-trash"></i></button>' +
         '</div>' +
       '</div>';
     }).join('');
