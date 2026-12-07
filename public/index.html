@@ -1335,7 +1335,8 @@ function openBatch(bid) {
   var b = batches.find(x => x._id === bid);
   if (!b) return;
   document.getElementById('subjPageTitle').textContent = b.name;
-  document.getElementById('subjPageSub').textContent = b.subjects.length + ' subjects';
+  var _subjs = Array.isArray(b.subjects) ? b.subjects : [];
+  document.getElementById('subjPageSub').textContent = _subjs.length + ' subjects';
   var bPic = _safePic(b.pic);
   document.getElementById('batchHero').innerHTML = `
     <div class="hero-img">${bPic ? `<img src="${bPic}">` : '🎓'}</div>
@@ -1343,18 +1344,18 @@ function openBatch(bid) {
       <div class="hero-name">${_escHtml(b.name)}</div>
       ${b.description ? `<div class="hero-desc">${_escHtml(b.description)}</div>` : ''}
       <div class="hero-meta">
-        <span class="hero-stat"><i class="ti ti-books"></i>${b.subjects.length} subjects</span>
-        <span class="hero-stat"><i class="ti ti-layers"></i>${b.subjects.reduce((a,s)=>a+s.chapters.length,0)} chapters</span>
+        <span class="hero-stat"><i class="ti ti-books"></i>${_subjs.length} subjects</span>
+        <span class="hero-stat"><i class="ti ti-layers"></i>${_subjs.reduce((a,s)=>a+((s.chapters||[]).length),0)} chapters</span>
       </div>
     </div>`;
   var list = document.getElementById('subjectList');
-  list.innerHTML = !b.subjects.length ? '<div class="empty"><i class="ti ti-books"></i>No subjects yet</div>' :
-    b.subjects.map((s, si) => `
+  list.innerHTML = !_subjs.length ? '<div class="empty"><i class="ti ti-books"></i>No subjects yet</div>' :
+    _subjs.map((s, si) => `
       <div class="row" onclick="openSubject('${_escHtml(bid)}','${_escHtml(s._id)}')">
         <div class="row-icon" style="background:${_PASTEL[si % _PASTEL.length]}">${_escHtml(s.icon)}</div>
         <div class="row-info">
           <div class="row-name">${_escHtml(s.name)}</div>
-          <div class="row-sub">${s.chapters.length} chapters</div>
+          <div class="row-sub">${(s.chapters||[]).length} chapters</div>
         </div>
         <i class="ti ti-chevron-right row-arrow"></i>
       </div>`).join('');
@@ -1531,8 +1532,15 @@ async function load() {
     if (e && /401|403|banned|unauthorized/i.test(String(e.message))) {
       _purgeUserCaches();
       batches = [];
+      renderBatches(batches);
+      if (/401|unauthorized/i.test(String(e.message)) && typeof _showUnauthorizedGate === 'function') {
+        _showUnauthorizedGate();
+        return;
+      }
     }
     if (!batches.length) {
+      var bento = document.getElementById('batchBento');
+      if (bento) bento.innerHTML = '<div class="empty"><i class="ti ti-wifi-off"></i>Load failed</div>';
       var fg = document.getElementById('freeBatchGrid');
       if (fg) fg.innerHTML = '<div class="empty" style="grid-column:1/-1"><i class="ti ti-wifi-off"></i>Load failed</div>';
     }
@@ -1644,7 +1652,7 @@ function _batchCard(b, isPremiumLocked) {
     <div class="batch-body">
       <div class="batch-name">${_escHtml(b.name)}</div>
       ${b.description ? `<div class="batch-desc">${_escHtml(b.description)}</div>` : ''}
-      <div class="batch-meta">${b.subjects.length} subjects${isPremiumLocked ? ' · <span style="color:#f59e0b">🔒 Locked</span>' : ''}${b.price ? ' · <span style="color:#22c55e;font-weight:700">₹' + _escHtml(b.price) + '</span>' : ''}${rewardMetaHtml}</div>
+      <div class="batch-meta">${(b.subjects || []).length} subjects${isPremiumLocked ? ' · <span style="color:#f59e0b">🔒 Locked</span>' : ''}${b.price ? ' · <span style="color:#22c55e;font-weight:700">₹' + _escHtml(b.price) + '</span>' : ''}${rewardMetaHtml}</div>
       ${actionBtns}
     </div>
   </div>`;

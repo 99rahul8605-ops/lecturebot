@@ -195,4 +195,7 @@
   document.addEventListener('visibilitychange', function () { if (!document.hidden) H.paintQuote(); });
 
   setFilterState('all');
+  if (typeof batches !== 'undefined' && Array.isArray(batches) && batches.length) {
+    window.renderBatches(batches);
+  }
 })();
