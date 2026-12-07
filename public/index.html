@@ -6,7 +6,7 @@
 <title>EduBot</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-<!-- The selected ad SDK (AdsGram or Monetag) loads dynamically after /api/config. -->
+<!-- The AdsGram SDK loads dynamically after /api/config. -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@2.44.0/tabler-icons.min.css">
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
@@ -332,7 +332,7 @@ body.ready{transition:none}
 .access-card-header h2{font-size:18px;font-weight:700;margin-bottom:6px}
 .access-card-header p{font-size:13px;color:var(--text2);line-height:1.5}
 .countdown-box{padding:20px;text-align:center;background:var(--surface);border-top:1px solid var(--border)}
-body:not(.light-mode) .countdown-box{background:linear-gradient(135deg,#0f1a2e,#0a0e1a);border-top:0}
+body:not(.light-mode) .countdown-box{background:#1A1812;border-top:1px solid #2B2820}
 .countdown-time{font-size:42px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums;letter-spacing:2px}
 .countdown-label{font-size:12px;color:var(--text2);margin-top:4px}
 .countdown-bar{height:4px;background:var(--surface3);border-radius:2px;margin:12px 20px 0;overflow:hidden}
@@ -910,7 +910,7 @@ body:not(.light-mode) .countdown-box{background:linear-gradient(135deg,#0f1a2e,#
     <i class="ti ti-clock"></i>
     Study
   </button>
-  <button class="nav-tab" id="navRewards" onclick="switchNavTab('earn')">
+  <button class="nav-tab" id="navRewards" onclick="switchNavTab('access')">
     <i class="ti ti-gift"></i>
     <span id="accessDot" class="access-dot locked" style="position:relative;display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--red);margin-left:4px;vertical-align:middle"></span>
     <span class="nav-label">Rewards</span>
@@ -2199,10 +2199,7 @@ async function startSpin() {
     return;
   }
 
-  // Rotate between the 2 genuinely reward-gated Monetag formats (see _nextAdFormat)
-  var format = _adProvider === 'monetag' ? _nextAdFormat() : 'reward';
-  var adStartedAt = Date.now();
-  var adPromise = _adProvider === 'monetag' && format === 'pop' ? _adSdkShow('pop') : _adSdkShow();
+    var adPromise = _adSdkShow();
 
   try {
     await adPromise;
@@ -2301,20 +2298,14 @@ function handlePic(input) {
 }
 
 // ── Admin ─────────────────────────────────────────────────────────────────────
-// Loads the Monetag SDK script with the zone ID from /api/config (instead of a
 // hardcoded <script> tag in <head>) so the ad zone can be changed via the
-// MONETAG_ZONE_ID env var without touching this file. The SDK's global show
 // function is named show_<zone>, so we can't hardcode that name either — every
-// ad call site uses the _monetagShow()/_monetagReady() wrappers below instead.
 //
 // TEMP A/B TEST (see server.js /mn-sdk.js route comment): loading directly
-// from libtl.com instead of our same-origin /mn-sdk.js proxy, to check whether
 // the proxy (a same-origin third-party-script technique commonly used to beat
-// ad-blockers) was getting flagged by Monetag's traffic-quality/anti-fraud
 // systems and suppressing CPM to remnant-tier demand. If CPM recovers over
 // the next few days, this was the cause — if not, switch s.src back to
 // '/mn-sdk.js' to restore ad-blocker resistance without losing anything.
-// Provider is selected by /api/config. The existing Monetag integration is retained.
 var _adProvider = 'none'; // fail closed until config loaded
 var _adsPaused = true;
 var _adsgramBlockId = '57682';
@@ -2339,9 +2330,7 @@ function loadAdsgramSdk(blockId) {
 }
 function _adSdkReady() {
   if (_adProvider === 'none') return false;
-  if (_adProvider === 'adsgram') return !!_adsgramController;
-  return _monetagReady();
-}
+  if (_adProvider === 'adsgram') return !!_adsgramController;}
 function _adSdkShow(arg) {
   if (window._paymentInProgress) return Promise.reject(new Error('Payment in progress'));
   if (_adProvider === 'adsgram') {
@@ -2349,154 +2338,8 @@ function _adSdkShow(arg) {
     // AdsGram only resolves successfully for a completed rewarded placement;
     // skipped, unavailable or failed ads reject and never grant rewards.
     return _adsgramController.show();
-  }
-  if (_adProvider === 'monetag') return _monetagShow(arg);
-  return Promise.reject(new Error('Ads disabled'));
+  }  return Promise.reject(new Error('Ads disabled'));
 }
-var _monetagZoneId = null;
-var _monetagSdkPromise = null;
-function loadMonetagSdk(zoneId) {
-  if (_monetagSdkPromise) return _monetagSdkPromise;
-  _monetagZoneId = zoneId;
-  _monetagSdkPromise = new Promise(function(resolve) {
-    var s = document.createElement('script');
-    s.src = 'https://libtl.com/sdk.js';
-    s.setAttribute('data-zone', zoneId);
-    s.setAttribute('data-sdk', 'show_' + zoneId);
-    s.onload = function() { resolve(true); };
-    s.onerror = function() { resolve(false); };
-    document.head.appendChild(s);
-  });
-  return _monetagSdkPromise;
-}
-function _monetagReady() {
-  return !!_monetagZoneId && typeof window['show_' + _monetagZoneId] === 'function';
-}
-function _monetagShow(arg) {
-  // Pause every ad trigger (rewarded interstitial/popup/ambient in-app) while a
-  // payment/checkout is in progress, so an ad can never pop over the Razorpay
-  // checkout window or a manual UTR submission. See _paymentInProgress in the
-  // Payment Modal section (buyBatch()/closePayModal()) for where this is set.
-  if (window._paymentInProgress) return Promise.resolve();
-  return window['show_' + _monetagZoneId](arg);
-}
-
-// Exposes the in-flight/settled SDK-load promise from loadMonetagSdk() above
-// so checkAdBlocker() (called from init()) can await the SAME load attempt
-// instead of triggering a second one.
-function getMonetagSdkPromise() { return _monetagSdkPromise; }
-
-// Hard-blocks the app if the Monetag SDK script failed to load — this is the
-// same signal already used for the "Ad blocker detected!" toasts elsewhere,
-// just enforced as a full app gate here instead of only affecting the
-// ad-watch flows. Checked immediately (no artificial extra wait) — whatever
-// time the script tag's own onload/onerror naturally takes is what's used, so
-// a slow (but not blocked) connection could occasionally be caught by this;
-// that tradeoff was chosen deliberately over adding delay for everyone.
-// Owner is exempt — checked before this is ever called, same pattern as ban/
-// force-join checks.
-// Fresh, repeatable ad-blocker probe — unlike the one-time SDK script tag
-// (which, once loaded successfully, stays loaded in memory even if the user
-// re-enables their ad-blocker afterward), this makes a NEW network request
-// every time it's called, with a cache-busting param so the browser can't
-// just reuse a cached "it worked" result. This is what makes ongoing
-// re-checking possible instead of only checking once at page load.
-function _probeAdBlocker() {
-  return new Promise(function(resolve) {
-    var settled = false;
-    var s = document.createElement('script');
-    s.src = 'https://libtl.com/sdk.js?_probe=' + Date.now();
-    function done(ok) { if (settled) return; settled = true; s.remove(); resolve(ok); }
-    s.onload = function() { done(true); };
-    s.onerror = function() { done(false); };
-    document.head.appendChild(s);
-    setTimeout(function() { done(false); }, 5000); // don't hang forever on a stalled request
-  });
-}
-
-// Shared by both the initial check and every periodic re-check below —
-// decides whether THIS user should see the ad-blocker gate right now.
-async function _isAdBlockerActiveForUser() {
-  if (_adProvider !== 'monetag') return false; // Monetag-specific script probe
-  if (canBypassRestrictions()) return false;
-  if (window._adsFreeActive) return false; // Ads-Free subscribers are never shown the ad-blocker wall — they don't need ads at all
-  try {
-    var exemptData = await apiFetch('/api/adblock-exempt/me');
-    if (exemptData && exemptData.exempt) return false;
-  } catch (e) { /* exemption check failed — fall through to the probe result */ }
-  return !(await _probeAdBlocker());
-}
-
-async function checkAdBlocker() {
-  if (_adProvider !== 'monetag') return false; // AdsGram uses its own SDK and ad availability
-  try {
-    var sdkPromise = getMonetagSdkPromise();
-    if (!sdkPromise) return false; // config fetch itself failed — don't punish the user for our own issue
-    var loaded = await sdkPromise;
-    if (loaded === false) {
-      var blocked = await _isAdBlockerActiveForUser();
-      if (blocked) { document.getElementById('adBlockGate').classList.remove('hidden'); return true; }
-      return false;
-    }
-    startAdBlockerMonitoring(); // initial load succeeded — start watching for it being turned on later
-    setupInAppInterstitial();   // start the passive ambient ad stream (see function for why it's separate)
-    return false;
-  } catch (e) {
-    return false; // never block a legit user over an unexpected error here
-  }
-}
-
-// Monetag's third documented format for this zone — "In-App Interstitial" —
-// isn't a per-action reward-gated call like the other two; it's a
-// self-scheduling ambient ad stream that Monetag's own SDK manages
-// internally once configured (no .then()/.catch() reward callback exists for
-// it, per Monetag's own docs). Set up once per app session, not tied to any
-// specific button/action, and not part of the Rewarded Interstitial/Popup
-// rotation used for Spin and Watch Ad (those two are the only formats that
-// can actually confirm a genuine watch before granting a reward).
-var _inAppInterstitialStarted = false;
-function setupInAppInterstitial() {
-  if (_adProvider !== 'monetag') return; // AdsGram has no Monetag ambient format
-  if (_inAppInterstitialStarted || !_monetagReady() || window._adsFreeActive) return;
-  _inAppInterstitialStarted = true;
-  try {
-    _monetagShow({
-      type: 'inApp',
-      // 2 ads within 20 minutes (0.333 hours), at least 60s apart, first one
-      // 5s after the page loads. Session persists across navigation (last
-      // digit 0 = everyPage: false). Reduced from the default 2-per-6-min
-      // (~20 ads/hour) down to ~6 ads/hour max, so it stays present without
-      // being frustrating.
-      inAppSettings: { frequency: 2, capping: 0.334, interval: 60, timeout: 5, everyPage: false }
-    });
-  } catch (e) { /* purely ambient — failing here shouldn't affect anything else */ }
-}
-
-// Re-checks periodically (and whenever the user comes back to the app) so
-// someone can't just disable their ad-blocker once to get past the initial
-// gate, then re-enable it and keep using the app ad-block-free for the rest
-// of the session. Re-shows the gate the moment blocking is detected again.
-var _adBlockerMonitorInterval = null;
-function startAdBlockerMonitoring() {
-  if (_adProvider !== 'monetag') return;
-  if (_adBlockerMonitorInterval || canBypassRestrictions()) return;
-  var recheck = async function() {
-    if (document.getElementById('adBlockGate') && !document.getElementById('adBlockGate').classList.contains('hidden')) return; // already showing
-    if (await _isAdBlockerActiveForUser()) document.getElementById('adBlockGate').classList.remove('hidden');
-  };
-  _adBlockerMonitorInterval = setInterval(recheck, 45000);
-  document.addEventListener('visibilitychange', function() {
-    if (!document.hidden) {
-      recheck();
-      // Safety net: if the payment modal got dismissed some other way (back
-      // button, app switch) without going through closePayModal(), don't leave
-      // ads paused forever.
-      var pm = document.getElementById('payModal');
-      if (pm && !pm.classList.contains('show')) window._paymentInProgress = false;
-    }
-  });
-}
-
 // Moderation preview: focus on actual educational content while ads are paused.
 function applyModerationUI() {
   if (window.RewardsUI) RewardsUI.setAdsPaused(!!_adsPaused);
@@ -2536,9 +2379,7 @@ async function checkAdminAccess() {
     window._razorpayKeyId = config.razorpayKeyId || '';
     window._adsFreeWeeklyPrice = config.adsFreeWeeklyPrice || 20;
     window._adsFreeMonthlyPrice = config.adsFreeMonthlyPrice || 60;
-    _fjRequired = !!config.forceJoinRequired;
-    window._monetagZoneConfig = config.monetagZoneId || '11502469';
-    _adsPaused = config.adsPaused !== false;
+    _fjRequired = !!config.forceJoinRequired;    _adsPaused = config.adsPaused !== false;
     _adProvider = _adsPaused ? 'none' : (config.adProvider || 'none');
     applyModerationUI();
     var accessHint = document.querySelector('#page-access .topbar [style*="font-size:10px"]');
@@ -2616,7 +2457,6 @@ function openAdmin(tab) {
   var chosen = tab && _adminTabAllowed(tab) ? tab : _firstAllowedAdminTab();
   if (!chosen) return;
   document.getElementById('adminModal').classList.add('show');
-  var cb = document.getElementById('contactBtn'); if (cb) cb.style.display = 'none';
   populateAllSelects();
   switchTab(chosen);
   if (hasAdminPower('adminPanel') && hasAdminPower('uploadLectures') && _autoModeActive && _lastAutoInfo) _setAutoModeUI(true, _lastAutoInfo);
@@ -2624,7 +2464,6 @@ function openAdmin(tab) {
 }
 function closeAdmin() {
   document.getElementById('adminModal').classList.remove('show');
-  var cb = document.getElementById('contactBtn'); if (cb) cb.style.display = '';
 }
 function closeModalOutside(e) { if (e.target.id==='adminModal') closeAdmin(); }
 
@@ -3426,7 +3265,7 @@ function buyBatch(bid) {
   _paySsBase64 = null;
   _payOriginalPrice = b.price || 0;
   _payAppliedCoupon = null;
-  window._paymentInProgress = true; // pauses ad triggers until closePayModal()/checkout finishes — see _monetagShow()
+  window._paymentInProgress = true; // pauses ad triggers until closePayModal()/checkout finishes
 
   // Set batch info
   document.getElementById('payBatchName').textContent = b.name;
@@ -4234,11 +4073,9 @@ function _lecRowHtml(l, i) {
 }
 
 // Shared across every reward-gated ad-trigger point (Spin, Watch Ad,
-// lecture-click ad) so the two genuinely reward-gated Monetag formats rotate
 // in strict order. IMPORTANT: only "Rewarded Interstitial" (no-arg) and
 // "Rewarded Popup" ('pop') belong here — both resolve/reject a real promise
 // after the user actually watches or skips, which is what makes them safe to
-// gate a reward on. Monetag's third documented format for this zone,
 // "In-App Interstitial" ({type:'inApp', inAppSettings:{...}}), is a
 // self-scheduling AMBIENT ad system with no per-call reward callback at all
 // — it can't tell us whether any specific user action was rewarded, so it's
@@ -4248,15 +4085,7 @@ function _lecRowHtml(l, i) {
 // that isn't a real parameter this zone recognizes at all — the SDK likely
 // silently fell back to plain interstitial behavior for it, which is why
 // "Interstitial" appeared far more often than intended.
-function _nextAdFormat() {
-  try {
-    var formats = ['interstitial', 'pop'];
-    var idx = parseInt(localStorage.getItem('edubot_ad_format_idx') || '0', 10);
-    var format = formats[idx % formats.length];
-    localStorage.setItem('edubot_ad_format_idx', String(idx + 1));
-    return format;
-  } catch (e) { return 'interstitial'; }
-}
+
 
 // Lecture and notes buttons always open content directly.
 // No third-click advertisements or ad-related restrictions here.
@@ -4371,12 +4200,10 @@ async function _afterAdsFreePurchase() {
   renderAdsFreeBanner();
   renderAccessCard();
 
-  // Monetag's in-app format is a self-scheduling stream. Once started there
-  // is no reliable client-side cancel API in this integration, so merely
+    // is no reliable client-side cancel API in this integration, so merely
   // setting _adsFreeActive=true cannot stop ads already queued by the SDK.
   // After a confirmed Ads-Free activation, reload into a clean session. On
-  // the next init() Ads-Free status is resolved first and Monetag is never
-  // loaded at all.
+    // loaded at all.
   if (window._adsFreeActive) {
     setTimeout(function () { location.reload(); }, 700);
   }
@@ -4774,10 +4601,7 @@ async function watchAd() {
     return;
   }
 
-  // Rotate between the 2 genuinely reward-gated Monetag formats (see _nextAdFormat)
-  var format = _adProvider === 'monetag' ? _nextAdFormat() : 'reward';
-  var adStartedAt = Date.now();
-  var adPromise = _adProvider === 'monetag' && format === 'pop' ? _adSdkShow('pop') : _adSdkShow();
+    var adPromise = _adSdkShow();
 
   adPromise
     .then(function() {
@@ -5176,13 +5000,10 @@ async function init() {
   if (!isAdmin) reportDeviceFingerprint(); // staff accounts are excluded from same-device/IP alerts
   if (!canBypassRestrictions()) await loadAdsFreeStatus(); // resolve paid state BEFORE any ad SDK is loaded
 
-  // Only free users should ever load Monetag. This prevents a paid Ads-Free
-  // user from inheriting an SDK/session that was initialized before their
+    // user from inheriting an SDK/session that was initialized before their
   // subscription status was known.
   if (!canBypassRestrictions() && !window._adsFreeActive) {
-    if (_adProvider === 'adsgram') await loadAdsgramSdk(_adsgramBlockId);
-    else if (_adProvider === 'monetag') await loadMonetagSdk(window._monetagZoneConfig || '11502469');
-  }
+    if (_adProvider === 'adsgram') await loadAdsgramSdk(_adsgramBlockId);  }
 
   if (!canBypassRestrictions()) {
     var adBlocked = await checkAdBlocker();
@@ -5546,7 +5367,7 @@ body.light-mode .lec-mini-notes{background:var(--surface2);color:var(--text)}
 .ann-admin-title{font-size:12px;font-weight:600;color:var(--text2);margin-bottom:10px;display:flex;align-items:center;gap:5px}
 
 /* ── Contact Button ───────────────────────────── */
-#contactBtn{position:fixed;bottom:calc(80px + var(--tg-safe-bottom,0px));right:16px;z-index:300;cursor:pointer;user-select:none}
+
 #contactInner{
   display:flex;align-items:center;gap:0;
   background:linear-gradient(135deg,var(--accent),var(--accent2));
@@ -5556,7 +5377,7 @@ body.light-mode .lec-mini-notes{background:var(--surface2);color:var(--text)}
   overflow:hidden;max-width:42px;height:42px;
 }
 #contactInner.expanded{max-width:180px;padding:10px 14px;gap:7px}
-#contactIcon{font-size:18px;flex-shrink:0;line-height:1}
+
 #contactText{
   font-size:12px;font-weight:700;color:#fff;white-space:nowrap;
   overflow:hidden;max-width:0;opacity:0;
@@ -5799,36 +5620,15 @@ body.light-mode .lec-mini-notes{background:var(--surface2);color:var(--text)}
 </div>
 
 <!-- Contact Floating Button -->
-<div id="contactBtn" onclick="handleContact()">
-  <div id="contactInner">
-    <span id="contactIcon">💬</span>
-    <span id="contactText"></span>
-  </div>
+
 </div>
 
 <script>
 var _contactExpanded=false,_contactTimer=null;
-function handleContact(){
-  if(!_contactExpanded){
-    _contactExpanded=true;
-    document.getElementById('contactInner').classList.add('expanded');
-    document.getElementById('contactIcon').textContent='📩';
-    document.getElementById('contactText').textContent='Tap again to open';
-    _contactTimer=setTimeout(collapseContact, 4000);
-  } else {
-    clearTimeout(_contactTimer);
-    var _cl = window._contactLink || ('https://t.me/' + (window._botUsername||''));
-    if (tg && /^https?:\/\/t\.me\//i.test(_cl) && typeof tg.openTelegramLink === 'function') { tg.openTelegramLink(_cl); }
-    else if (tg) { tg.openLink(_cl,{try_instant_view:false}); }
-    else { window.open(_cl,'_blank'); }
-    collapseContact();
-  }
-}
+
 function collapseContact(){
   _contactExpanded=false;clearTimeout(_contactTimer);
-  document.getElementById('contactInner').classList.remove('expanded');
-  setTimeout(function(){document.getElementById('contactIcon').textContent='💬';},300);
-}
+  document.getElementById('contactInner').classList.remove('expanded');}
 
 // ── Refer & Share ─────────────────────────────────────────────────────────────
 var _referLink = '';

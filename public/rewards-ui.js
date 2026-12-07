@@ -8,7 +8,7 @@
 (function () {
   var tg = window.Telegram && window.Telegram.WebApp;
   var R = window.RewardsUI = {};
-  var TABS = ['earn', 'refer', 'access'];
+  var TABS = ['access', 'refer', 'earn'];
   var LABELS = { earn: 'Spin & Earn', refer: 'Refer', access: 'Access' };
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
@@ -74,7 +74,7 @@
   R.setAdsPaused = function (paused) {
     document.body.classList.toggle('ads-paused', !!paused);
     var nr = $('navRewards');
-    if (nr) nr.setAttribute('onclick', "switchNavTab('" + (paused ? 'refer' : 'earn') + "')");
+    if (nr) nr.setAttribute('onclick', "switchNavTab('" + (paused ? 'refer' : 'access') + "')");
     var label = nr && nr.querySelector('.nav-label'); if (label) label.textContent = paused ? 'Refer' : 'Rewards';
   };
 

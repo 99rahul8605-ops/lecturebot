@@ -138,7 +138,7 @@
   };
 
   // ── rewards strip (live access timer) ─────────────────────────────────────────
-  H.openRewards = function () { switchNavTab(window._adsPaused ? 'refer' : 'earn'); };
+  H.openRewards = function () { switchNavTab(window._adsPaused ? 'refer' : 'access'); };
   H.syncStrip = function () {
     var strip = $('hmStrip'), sub = $('hmStripSub'); if (!strip) return;
     if (window._adsPaused) { strip.style.display = 'none'; return; }               // moderation mode: no ad/earn features
