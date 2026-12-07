@@ -27,8 +27,12 @@ describe("Root Security Fixes — Crypto, Auth & Error Middleware", () => {
       json(body) { payload = body; return this; },
     };
     mw({}, fakeRes, () => {});
-    fakeRes.json({ error: "MongoTimeoutError: internal URI", code: "DB_DOWN", message: "stack leak" });
-    assert.equal(payload.error.message, "Server error");
+    fakeRes.json({ error: "MongoTimeoutError: internal URI" });
+    assert.equal(payload.error, "Server error. Please try again.");
+
+    fakeRes.json({ error: { code: "DB_DOWN", message: "stack leak" } });
+    assert.equal(payload.error.code, "DB_DOWN");
+    assert.equal(payload.error.message, "Server error. Please try again.");
 
     let errStatus = 0;
     let errBody = null;
@@ -39,11 +43,11 @@ describe("Root Security Fixes — Crypto, Auth & Error Middleware", () => {
     };
     security.expressErrorHandler({ type: "entity.parse.failed" }, {}, errRes, () => {});
     assert.equal(errStatus, 400);
-    assert.equal(errBody.error, "Invalid JSON payload");
+    assert.equal(errBody.error, "Invalid request payload");
 
     security.expressErrorHandler({ status: 413, message: "entity too large" }, {}, errRes, () => {});
     assert.equal(errStatus, 413);
-    assert.equal(errBody.error, "Request body too large");
+    assert.equal(errBody.error, "Request too large");
   });
 });
 
