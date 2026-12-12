@@ -1214,21 +1214,23 @@ var tg = window.Telegram && window.Telegram.WebApp;
     }
   }, true);
 
-  // Report JavaScript CSP violations (e.g., console eval / Function / blocked script injection).
+  // Report JavaScript eval/wasm-eval CSP violations (ignoring browser extensions and third-party CDN resources).
   document.addEventListener('securitypolicyviolation', function (e) {
     try {
       var dir = String((e && e.violatedDirective) || '');
       var uri = String((e && e.blockedURI) || '');
+      var srcFile = String((e && e.sourceFile) || '');
       if (!dir || dir.indexOf('script-src') !== 0) return;
-      if (/^(chrome-extension|moz-extension|safari-extension|safari-web-extension):/i.test(uri)) return;
-      _reportSec('csp_violation', dir + ': ' + (uri || 'inline/eval').slice(0, 90));
+      if (/^(chrome-extension|moz-extension|safari-extension|safari-web-extension|webkit-masked-url):/i.test(srcFile + ' ' + uri)) return;
+      if (uri === 'eval' || uri === 'wasm-eval') {
+        _reportSec('csp_violation', dir + ': ' + uri);
+      }
     } catch (_) {}
   });
 
-  // Watch for unauthorized dynamic <script> injections after initial scripts finish parsing.
+  // Watch for unauthorized inline/scheme <script> injections tampering with app globals/gates.
   function _startDomScriptWatcher() {
     if (typeof MutationObserver === 'undefined' || !document.documentElement) return;
-    var ALLOWED_HOSTS = ['https://telegram.org/', 'https://checkout.razorpay.com/', 'https://sad.adsgram.ai/', 'https://libtl.com/'];
     var mo = new MutationObserver(function (muts) {
       for (var i = 0; i < muts.length; i++) {
         var added = muts[i].addedNodes;
@@ -1237,15 +1239,13 @@ var tg = window.Telegram && window.Telegram.WebApp;
           if (!node || node.nodeType !== 1 || node.tagName !== 'SCRIPT') continue;
           var src = String(node.getAttribute('src') || node.src || '').trim();
           if (src) {
-            var ok = src.indexOf(location.origin + '/') === 0 || src.indexOf('/mn-sdk.js') === 0;
-            for (var h = 0; !ok && h < ALLOWED_HOSTS.length; h++) {
-              if (src.indexOf(ALLOWED_HOSTS[h]) === 0) ok = true;
+            if (/^(javascript|data):/i.test(src)) {
+              _reportSec('script_injection', 'Unsafe script scheme: ' + src.slice(0, 80));
             }
-            if (!ok) _reportSec('script_injection', 'Injected script src: ' + src.slice(0, 100));
           } else {
             var txt = String(node.textContent || '').trim();
-            if (txt && (_adsPaused !== false || /(initData|isOwner|isAdmin|adminPermissions|apiFetch|fetchAuth|localStorage|eval\s*\(|Function\s*\(|document\.cookie|\bbatches\b)/i.test(txt))) {
-              _reportSec('script_injection', 'Injected inline script (' + txt.length + ' chars)');
+            if (txt && /(window\.(isOwner|isAdmin|openBatch|hasAccess|canBypassRestrictions|checkAdminAccess)|adminPermissions\s*=|apiFetch\s*=|fetchAuth\s*=|tgOnlyGate|banGate)/i.test(txt)) {
+              _reportSec('script_injection', 'Injected tamper script (' + txt.length + ' chars)');
             }
           }
         }
@@ -1259,14 +1259,20 @@ var tg = window.Telegram && window.Telegram.WebApp;
     _startDomScriptWatcher();
   }
 
+  var _lastVisOrBlurAt = Date.now();
+  function _markVisChange() { _lastVisOrBlurAt = Date.now(); _dbgSmallHits = 0; }
+  document.addEventListener('visibilitychange', _markVisChange);
+  window.addEventListener('blur', _markVisChange);
+  window.addEventListener('pagehide', _markVisChange);
+
   window.__activateSecGuard = function (roleSnap) {
     if (_guardActivated) return;
     _guardActivated = true;
     _baseIsOwner = !!(roleSnap && roleSnap.isOwner);
     _baseIsAdmin = !!(roleSnap && roleSnap.isAdmin);
     _basePermsJson = JSON.stringify(Array.isArray(adminPermissions) ? adminPermissions : []);
+    // Monitor only app-owned security functions (not window.fetch, which WebViews/SDKs/extensions may wrap).
     _fnRefs = {
-      fetch: window.fetch,
       apiFetch: window.apiFetch,
       fetchAuth: window.fetchAuth,
       openBatch: window.openBatch,
@@ -1275,60 +1281,50 @@ var tg = window.Telegram && window.Telegram.WebApp;
       checkAdminAccess: window.checkAdminAccess,
     };
 
-    var isDesktop = ['tdesktop', 'weba', 'web', 'macos', 'unigram'].indexOf(_platform.toLowerCase()) >= 0;
     setInterval(function () {
       try {
-        // 1. Runtime JS tampering detection (role flags, core functions, security gate elements)
-        if (!_baseIsOwner) {
-          if (!!window.isOwner !== _baseIsOwner || !!window.isAdmin !== _baseIsAdmin || JSON.stringify(window.adminPermissions || []) !== _basePermsJson) {
-            _reportSec('js_tamper', 'Modified role state via JS');
-            window.isOwner = _baseIsOwner;
-            window.isAdmin = _baseIsAdmin;
-          }
-          if (_fnRefs) {
-            var fnKeys = Object.keys(_fnRefs);
-            for (var i = 0; i < fnKeys.length; i++) {
-              var fnName = fnKeys[i];
-              if (window[fnName] !== _fnRefs[fnName]) {
-                _reportSec('js_tamper', 'Hooked/modified window.' + fnName);
-                try { window[fnName] = _fnRefs[fnName]; } catch (_) {}
-              }
-            }
-          }
-          var gates = ['tgOnlyGate', 'banGate', 'maintenanceGate', 'forceJoinGate'];
-          for (var g = 0; g < gates.length; g++) {
-            if (!document.getElementById(gates[g])) {
-              _reportSec('js_tamper', 'Removed DOM gate #' + gates[g]);
+        if (_baseIsOwner) return;
+
+        // 1. Runtime JS tampering detection (role flags, app security functions, DOM gates)
+        if (!!window.isOwner !== _baseIsOwner || !!window.isAdmin !== _baseIsAdmin || JSON.stringify(window.adminPermissions || []) !== _basePermsJson) {
+          _reportSec('js_tamper', 'Modified role state via JS');
+          window.isOwner = _baseIsOwner;
+          window.isAdmin = _baseIsAdmin;
+        }
+        if (_fnRefs) {
+          var fnKeys = Object.keys(_fnRefs);
+          for (var i = 0; i < fnKeys.length; i++) {
+            var fnName = fnKeys[i];
+            if (window[fnName] !== _fnRefs[fnName]) {
+              _reportSec('js_tamper', 'Hooked/modified window.' + fnName);
+              try { window[fnName] = _fnRefs[fnName]; } catch (_) {}
             }
           }
         }
-
-        // 2. DevTools docked panel & debugger pause check (non-owners only, foreground visible tab)
-        if (!_baseIsOwner && document.visibilityState === 'visible') {
-          if (isDesktop) {
-            var dw = (window.outerWidth || 0) - (window.innerWidth || 0);
-            var dh = (window.outerHeight || 0) - (window.innerHeight || 0);
-            if (dw > 220 || dh > 240) {
-              _reportSec('devtools_open', 'Docked DevTools viewport delta ' + dw + 'x' + dh);
-            }
+        var gates = ['tgOnlyGate', 'banGate', 'maintenanceGate', 'forceJoinGate'];
+        for (var g = 0; g < gates.length; g++) {
+          if (!document.getElementById(gates[g])) {
+            _reportSec('js_tamper', 'Removed DOM gate #' + gates[g]);
           }
+        }
+
+        // 2. Debugger pause check (requires 2 consecutive foreground hits to avoid OS sleep/lag false alerts;
+        // avoids outerWidth/innerHeight delta which false-triggers in Telegram Web iframes and scaled desktop windows).
+        if (document.visibilityState === 'visible' && (Date.now() - _lastVisOrBlurAt) > 4000) {
           var t0 = performance.now();
           debugger;
           var dt = performance.now() - t0;
-          if (document.visibilityState === 'visible') {
-            if (dt > 500) {
+          if (document.visibilityState === 'visible' && dt > 180 && dt < 60000) {
+            _dbgSmallHits++;
+            if (_dbgSmallHits >= 2) {
               _dbgSmallHits = 0;
               _reportSec('debugger_triggered', 'Debugger pause (' + Math.round(dt) + 'ms)');
-            } else if (dt > 140) {
-              _dbgSmallHits++;
-              if (_dbgSmallHits >= 2) {
-                _dbgSmallHits = 0;
-                _reportSec('debugger_triggered', 'Repeated debugger pause (' + Math.round(dt) + 'ms)');
-              }
-            } else {
-              _dbgSmallHits = 0;
             }
+          } else {
+            _dbgSmallHits = 0;
           }
+        } else {
+          _dbgSmallHits = 0;
         }
       } catch (_) {}
     }, 3000);
